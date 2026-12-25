@@ -136,6 +136,7 @@ fn hints_are_optional_and_never_trusted_blindly() -> io::Result<()> {
     }
     db.delete(&[7])?;
     let expected = db.scan(b"")?;
+    db.sync()?;
     drop(db);
     let hints = || -> io::Result<Vec<_>> {
         let mut paths = fs::read_dir(dir.path())?
@@ -176,6 +177,7 @@ fn hint_left_by_a_crashed_rotation_is_ignored() -> io::Result<()> {
     let db = open()?;
     db.set(b"a", &[1; 3000])?;
     db.set(b"b", &[2; 3000])?;
+    db.sync()?;
     drop(db);
     let stale = fs::read(&hint)?;
     // Crash after writing the hint but before creating the next log, so the

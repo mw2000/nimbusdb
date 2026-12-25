@@ -38,11 +38,55 @@ impl SegmentId {
         format!("{}.hint", self.filename())
     }
 
+    /// Delete every segment that `self` supersedes, with its hint.
+    /// # Errors
+    /// Returns filesystem errors. Leftovers are harmless and retried by the
+    /// next compaction.
+    pub fn supersede(self, dir: &Path) -> io::Result<()> {
+        for old in Entry::scan(dir)?.into_iter().filter(|old| old.id < self) {
+            old.remove(dir)?;
+        }
+        File::open(dir)?.sync_all()
+    }
+}
+
+/// A segment as named on disk.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    /// The segment's identity.
+    pub id: SegmentId,
+    /// For a log whose predecessor is not known to be durable, the length the
+    /// predecessor must have for this log to count.
+    pub after: Option<u64>,
+}
+
+impl Entry {
+    /// The file name: that of the segment, or `N.LENGTH.tail` with both
+    /// numbers twenty digits long.
+    #[must_use]
+    pub fn filename(self) -> String {
+        match self.after {
+            Some(len) => format!("{:020}.{len:020}.tail", self.id.number),
+            None => self.id.filename(),
+        }
+    }
+
+    /// Delete the segment and its hint.
+    /// # Errors
+    /// Returns filesystem errors other than a missing hint.
+    pub fn remove(self, dir: &Path) -> io::Result<()> {
+        match fs::remove_file(dir.join(self.id.hint())) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => fs::remove_file(dir.join(self.filename())),
+        }
+    }
+
     /// List segments in log order.
     /// # Errors
     /// Rejects any entry that is not a segment, a hint or the checkpoint
     /// staging file.
     pub fn scan(dir: &Path) -> io::Result<Vec<Self>> {
+        let digits = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
         let mut list = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -52,9 +96,9 @@ impl SegmentId {
                 continue;
             }
             let (number, ext) = name.split_once('.').ok_or(CORRUPT)?;
-            if number.len() != 20
-                || !number.bytes().all(|b| b.is_ascii_digit())
-                || !matches!(ext, "log" | "base" | "log.hint" | "base.hint")
+            let after = ext.strip_suffix(".tail").filter(|len| digits(len));
+            if !digits(number)
+                || !(after.is_some() || matches!(ext, "log" | "base" | "log.hint" | "base.hint"))
                 || !entry.file_type()?.is_file()
             {
                 return Err(io::Error::new(
@@ -64,25 +108,12 @@ impl SegmentId {
             }
             if !ext.ends_with("hint") {
                 let number = number.parse().map_err(|_| CORRUPT)?;
-                list.push(Self { number, base: ext == "base" });
+                let after = after.map(str::parse).transpose().map_err(|_| CORRUPT)?;
+                list.push(Self { id: SegmentId { number, base: ext == "base" }, after });
             }
         }
         list.sort_unstable();
         Ok(list)
-    }
-
-    /// Delete every segment that `self` supersedes, with its hint.
-    /// # Errors
-    /// Returns filesystem errors. Leftovers are harmless and retried by the
-    /// next compaction.
-    pub fn supersede(self, dir: &Path) -> io::Result<()> {
-        for old in Self::scan(dir)?.into_iter().filter(|&old| old < self) {
-            match fs::remove_file(dir.join(old.hint())) {
-                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-                _ => fs::remove_file(dir.join(old.filename()))?,
-            }
-        }
-        File::open(dir)?.sync_all()
     }
 }
 
@@ -135,7 +166,7 @@ impl Segment {
     /// Returns mapping failures.
     pub fn seal(&self) -> io::Result<()> {
         if self.map.get().is_none() {
-            // Only the writer seals, so losing this race is impossible and harmless.
+            // Sealing is serialized, so losing this race is impossible and harmless.
             let _ = self.map.set(Self::map(&self.file)?);
         }
         Ok(())

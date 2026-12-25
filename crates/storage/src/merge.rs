@@ -1,7 +1,7 @@
-//! Compaction beside live traffic. A merge seals the log, copies the records
+//! Compaction beside live traffic. A merge rotates the log, copies the records
 //! the index still points at into a checkpoint, publishes it, then moves the
 //! index over. It takes the log lock for one bounded chunk at a time and never
-//! while touching the disk, except to rotate the log at the start.
+//! while syncing the disk.
 //!
 //! Writes racing with the merge only ever land in logs newer than the
 //! checkpoint, so replaying checkpoint then logs is right at every step. The
@@ -20,6 +20,7 @@ use crate::frame::{CORRUPT, Change, Frame, Records};
 use crate::hint::Hint;
 use crate::index::INLINE;
 use crate::log::Log;
+use crate::sealer::Sealer;
 use crate::segment::{Segment, SegmentId};
 
 /// One compaction: the sealed segments it reads and the checkpoint it writes.
@@ -59,10 +60,9 @@ impl Merge {
     ) -> io::Result<()> {
         assert!(chunk > 0);
         let span = info_span!("storage.compact", live = Empty, bytes = Empty).entered();
-        // Sync first without the lock, so the rotation under it has little left.
-        Self::sync(log)?;
-        pause()?;
         let merge = log.write().expect("writer panicked").split()?;
+        pause()?;
+        Sealer::through(log, merge.id.number)?;
         pause()?;
         let mut hint = Hint::default();
         let mut expired = Vec::new();
@@ -70,7 +70,7 @@ impl Merge {
         let bytes = segment.frames()?.len() as u64;
         span.record("live", live);
         span.record("bytes", bytes);
-        Self::sync(log)?;
+        Sealer::sync(log)?;
         pause()?;
         fs::rename(merge.dir.join("nimbus.tmp"), merge.dir.join(merge.id.filename()))?;
         File::open(&merge.dir)?.sync_all()?;
@@ -89,18 +89,6 @@ impl Merge {
         let Self { dir, id, .. } = merge;
         pause()?;
         id.supersede(&dir)
-    }
-
-    /// Persist every commit made before this call without blocking others.
-    /// Earlier logs were synced when they were sealed.
-    /// # Errors
-    /// Returns sync errors, after which the log refuses further use: the
-    /// kernel may have dropped the pages, so retrying could falsely succeed.
-    pub fn sync(log: &RwLock<Log>) -> io::Result<()> {
-        let active = log.read().expect("writer panicked").active()?;
-        active.file().sync_data().inspect_err(|_| {
-            log.write().expect("writer panicked").fail();
-        })
     }
 
     /// Copy live records into the staging file and sync it. Returns the mapped

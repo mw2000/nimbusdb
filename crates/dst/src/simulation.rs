@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -28,6 +28,10 @@ pub struct Simulation {
     value_limit: usize,
     dir: TempDir,
     model: Model,
+    /// The model after each commit since the last sync, starting with the sync.
+    history: Vec<Model>,
+    /// Log lengths by number at the last sync, which no power loss undercuts.
+    synced: BTreeMap<u64, u64>,
 }
 
 impl Simulation {
@@ -43,12 +47,27 @@ impl Simulation {
             segment_bytes: rng.u64(128..4096),
             sync_on_commit: false,
             compact_records: rng.usize(1..8),
+            background_seal: false,
         };
         // Longer values make hints worth writing; shorter ones suppress them.
         let value_limit = if rng.bool() { 96 } else { 600 };
         let dir = Self::directory()?;
         let model = Model::new();
-        Ok(Self { seed, step: 0, rng, clock, now: 1, options, value_limit, dir, model })
+        let history = vec![Model::new()];
+        let synced = BTreeMap::new();
+        Ok(Self {
+            seed,
+            step: 0,
+            rng,
+            clock,
+            now: 1,
+            options,
+            value_limit,
+            dir,
+            model,
+            history,
+            synced,
+        })
     }
 
     /// Crashes are simulated, so prefer memory over waiting for a real disk.
@@ -66,7 +85,7 @@ impl Simulation {
         let mut db = self.open()?;
         for step in 0..steps {
             self.step = step;
-            match self.rng.u8(0..16) {
+            match self.rng.u8(0..19) {
                 0 => self.compact(&db)?,
                 1 => {
                     drop(db);
@@ -75,6 +94,10 @@ impl Simulation {
                 2..=5 => self.write(&db)?,
                 6..=9 => self.batch(&db)?,
                 10 => db = self.tear(db)?,
+                11 => db = self.power_loss(db)?,
+                12 => {
+                    db.seal()?;
+                }
                 _ => self.set(&db)?,
             }
             self.check(&db, "live")?;
@@ -127,6 +150,7 @@ impl Simulation {
         } else {
             self.model.insert(key, (value, self.now + ttl));
         }
+        self.history.push(self.model.clone());
         Ok(())
     }
 
@@ -144,6 +168,7 @@ impl Simulation {
                 let key = self.key();
                 db.delete(&key)?;
                 self.model.remove(&key);
+                self.history.push(self.model.clone());
             }
             _ => self.set(db)?,
         }
@@ -172,6 +197,7 @@ impl Simulation {
         if self.rng.bool() {
             batch.commit()?;
             self.model = candidate;
+            self.history.push(self.model.clone());
         } else {
             batch.rollback();
         }
@@ -183,19 +209,13 @@ impl Simulation {
     /// Returns storage failures.
     pub fn tear(&mut self, db: Db) -> io::Result<Db> {
         let (key, value) = (self.key(), self.value());
-        db.sync()?;
+        self.sync(&db)?;
         let mut batch = db.batch();
         batch.set(&key, &value)?;
         batch.set(b"uncommitted", b"sentinel")?;
         batch.commit()?;
         drop(db);
-        let last = fs::read_dir(self.dir.path())?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<io::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
-            .max()
-            .expect("active file");
+        let (_, last) = self.files("log", "tail")?.pop_last().expect("active file");
         let file = File::options().write(true).open(last)?;
         let frame = 16 + 12 + 1 + value.len() + 12 + b"uncommitted".len() + b"sentinel".len();
         file.set_len(file.metadata()?.len() - self.rng.u64(1..=frame as u64))?;
@@ -225,9 +245,96 @@ impl Simulation {
             Ok(())
         });
         match result {
-            Err(error) if error.kind() == ErrorKind::Interrupted => Ok(()),
-            result => result,
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            result => result?,
         }
+        // Compaction syncs at a point only it knows, so start afresh.
+        self.sync(db)
+    }
+
+    /// Sync, and remember what must now survive any power loss.
+    /// # Errors
+    /// Returns storage failures.
+    pub fn sync(&mut self, db: &Db) -> io::Result<()> {
+        db.sync()?;
+        self.history = vec![self.model.clone()];
+        self.synced.clear();
+        assert!(self.files("tail", "tail")?.is_empty(), "sync left a log unsealed");
+        for (number, path) in self.files("log", "tail")? {
+            self.synced.insert(number, path.metadata()?.len());
+        }
+        Ok(())
+    }
+
+    /// Database files with either extension, by segment number.
+    /// # Errors
+    /// Returns directory failures.
+    pub fn files(&self, a: &str, b: &str) -> io::Result<BTreeMap<u64, PathBuf>> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(self.dir.path())? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == a || ext == b) {
+                let name = path.file_name().and_then(|name| name.to_str()).expect("ASCII name");
+                files.insert(name[..20].parse().expect("segment number"), path);
+            }
+        }
+        Ok(files)
+    }
+
+    /// Lose power: every log not yet known to be durable keeps a random part
+    /// of its unsynced bytes, and hints, which are never synced, may be cut.
+    /// Recovery must land on one committed state since the last sync.
+    /// # Errors
+    /// Returns recovery failures.
+    pub fn power_loss(&mut self, db: Db) -> io::Result<Db> {
+        drop(db);
+        let logs = self.files("log", "tail")?;
+        let mut cut = false;
+        for (number, path) in &logs {
+            let next = logs.get(&(number + 1));
+            if next.is_some_and(|next| next.extension().is_some_and(|ext| ext == "log")) {
+                continue;
+            }
+            let len = path.metadata()?.len();
+            let floor = self.synced.get(number).copied().unwrap_or(0);
+            let keep = match self.rng.u8(0..4) {
+                0 => floor,
+                1 => self.rng.u64(floor..=len),
+                _ => len,
+            };
+            cut |= keep < len;
+            File::options().write(true).open(path)?.set_len(keep)?;
+        }
+        for path in self.files("hint", "hint")?.into_values() {
+            if self.rng.u8(0..4) == 0 {
+                let len = self.rng.u64(0..=path.metadata()?.len());
+                File::options().write(true).open(path)?.set_len(len)?;
+            }
+        }
+        let db = self.open()?;
+        let rows = db.scan(b"")?;
+        for state in &mut self.history {
+            state.retain(|_, (_, expiry)| *expiry > self.now);
+        }
+        let matches = |state: &Model| {
+            state
+                .iter()
+                .map(|(key, (value, _))| (&key[..], value))
+                .eq(rows.iter().map(|(key, value)| (&key[..], value)))
+        };
+        let last = self.history.iter().rposition(matches);
+        let place = format!("seed={} step={}", self.seed, self.step);
+        let last = last.unwrap_or_else(|| panic!("{place} recovered a state never committed"));
+        assert!(cut || last + 1 == self.history.len(), "{place} lost a commit for no reason");
+        self.model = self.history[last].clone();
+        // Equal rows can hide different expiries; overwrite them to be sure.
+        for (key, value) in rows {
+            db.set_with_ttl(&key, &value, Duration::from_nanos(50))?;
+            let key = key.try_into().expect("one byte key");
+            self.model.insert(key, (value, self.now + 50));
+        }
+        self.sync(&db)?;
+        Ok(db)
     }
 
     /// Recover a copy of the files as they are now, as if the process died.

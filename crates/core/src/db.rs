@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nimbusdb_storage::{Change, Log, Merge};
+use nimbusdb_storage::{Change, Log, Merge, Sealer};
 use tracing::field::Empty;
 use tracing::{debug_span, info_span};
 
@@ -32,6 +32,10 @@ pub struct Options {
     /// How many records [`Db::compact`] examines per lock hold. Smaller values
     /// shorten the longest wait it causes; larger ones finish it sooner.
     pub compact_records: usize,
+    /// Make full log files durable on a background thread. Without it, that
+    /// happens in [`Db::seal`], [`Db::sync`] and [`Db::compact`], or in a
+    /// commit once too many are waiting.
+    pub background_seal: bool,
     /// Nanoseconds since the Unix epoch. Supply a monotonic virtual clock for simulation.
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -42,6 +46,7 @@ impl Default for Options {
             segment_bytes: 64 << 20,
             sync_on_commit: false,
             compact_records: 512,
+            background_seal: true,
             clock: Arc::new(|| {
                 let elapsed =
                     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch");
@@ -66,10 +71,15 @@ impl Options {
             if self.segment_bytes == 0 || self.compact_records == 0 {
                 return Err(ErrorKind::InvalidInput.into());
             }
-            let log = Log::open(path.as_ref(), (self.clock)())?;
+            let log = Log::open(path.as_ref(), (self.clock)(), self.sync_on_commit)?;
+            let log = Arc::new(RwLock::new(log));
+            // A durable log never leaves anything to seal.
+            let background = self.background_seal && !self.sync_on_commit;
+            let sealer = background.then(|| Sealer::spawn(log.clone())).transpose()?;
             Ok(Db {
                 options: self,
-                log: RwLock::new(log),
+                sealer,
+                log,
                 merging: Mutex::new(()),
                 watch: RwLock::new(None),
                 sequence: AtomicU64::new(0),
@@ -81,7 +91,8 @@ impl Options {
 /// A single writer and concurrent positioned readers.
 pub struct Db {
     options: Options,
-    log: RwLock<Log>,
+    sealer: Option<Sealer>,
+    log: Arc<RwLock<Log>>,
     merging: Mutex<()>,
     watch: RwLock<Option<SyncSender<Event>>>,
     sequence: AtomicU64,
@@ -174,6 +185,12 @@ impl Db {
         changes: impl Iterator<Item = Change<'a>> + Clone,
     ) -> io::Result<()> {
         let mut log = self.log.write().expect("writer panicked");
+        while log.backlog() >= Sealer::BACKLOG {
+            drop(log);
+            Sealer::step(&self.log)?;
+            log = self.log.write().expect("writer panicked");
+        }
+        let backlog = log.backlog();
         let mut events = Vec::new();
         let watch = self.watch.read().expect("watcher panicked");
         let commit = self.sequence.load(Ordering::Relaxed);
@@ -187,7 +204,12 @@ impl Db {
                 }
             }
         }
-        log.append(changes, now, self.options.segment_bytes, self.options.sync_on_commit)?;
+        log.append(changes, now, self.options.segment_bytes)?;
+        if log.backlog() > backlog
+            && let Some(sealer) = &self.sealer
+        {
+            sealer.wake();
+        }
         self.sequence.fetch_add(1, Ordering::Relaxed);
         // One commit is one event batch; keys arrive in byte order.
         events.sort_unstable_by(|a, b| a.key.cmp(&b.key));
@@ -266,12 +288,21 @@ impl Db {
         })
     }
 
-    /// Persist all earlier commits.
+    /// Persist all earlier commits while reads and writes continue.
     /// # Errors
     /// Returns filesystem sync failures.
     pub fn sync(&self) -> io::Result<()> {
         let span = debug_span!("db.sync", otel.status_code = Empty);
-        Observe::measure("sync", span, || self.log.read().expect("writer panicked").sync())
+        Observe::measure("sync", span, || Sealer::sync(&self.log))
+    }
+
+    /// Make the oldest full log file durable, returning false when none is
+    /// waiting. Only useful without [`Options::background_seal`].
+    /// # Errors
+    /// Returns filesystem errors, after which the database must be reopened.
+    pub fn seal(&self) -> io::Result<bool> {
+        let span = debug_span!("db.seal", otel.status_code = Empty);
+        Observe::measure("seal", span, || Sealer::step(&self.log))
     }
 
     /// Replace obsolete records with a sealed checkpoint while reads and

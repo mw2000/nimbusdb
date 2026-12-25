@@ -1,13 +1,15 @@
 //! The exclusively locked segment directory and its in-memory key index.
-//! Only the last log can have a torn tail; recovery truncates it.
+//! Only a log that was never sealed can have a torn tail; recovery truncates
+//! it and drops the logs after it, none of which was ever reported durable.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use metrics::{counter, describe_counter, describe_histogram, histogram};
+use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use tracing::field::Empty;
 use tracing::{debug_span, info, info_span, trace_span, warn};
 
@@ -15,17 +17,23 @@ use crate::frame::{CORRUPT, Change, Frame, Records};
 use crate::hint::Hint;
 use crate::index::{Index, Location};
 use crate::merge::Merge;
-use crate::segment::{Directory, Segment, SegmentId, Table};
+use crate::sealer::Pending;
+use crate::segment::{Directory, Entry, Segment, SegmentId, Table};
 
 const FRAME_BYTES: &str = "nimbusdb_storage.frame_bytes";
 const HINTS: &str = "nimbusdb_storage.hints_total";
 const ROTATIONS: &str = "nimbusdb_storage.rotations_total";
+/// How long each background seal took.
+pub const SEAL_SECONDS: &str = "nimbusdb_storage.seal_duration_seconds";
+const UNSEALED: &str = "nimbusdb_storage.unsealed_segments";
 const TORN_TAILS: &str = "nimbusdb_storage.torn_tails_total";
 
 static DESCRIBE: LazyLock<()> = LazyLock::new(|| {
     describe_histogram!(FRAME_BYTES, metrics::Unit::Bytes, "Encoded commit frame sizes");
     describe_counter!(HINTS, "Sealed segments opened by hint result: used, missing or rejected");
     describe_counter!(ROTATIONS, "Active segment rotations");
+    describe_histogram!(SEAL_SECONDS, metrics::Unit::Seconds, "Time to make a rotated log durable");
+    describe_gauge!(UNSEALED, "Rotated logs waiting to be made durable");
     describe_counter!(TORN_TAILS, "Recoveries that truncated a torn final append");
 });
 
@@ -39,20 +47,24 @@ pub struct Log {
     hint: Hint,
     buffer: Vec<u8>,
     failed: bool,
+    durable: bool,
+    pending: VecDeque<Pending>,
+    gate: Arc<Mutex<()>>,
 }
 
 impl Log {
     /// Recover the latest checkpoint and subsequent writes at Unix time `now`
     /// in nanoseconds, taking an exclusive process lock on the directory.
+    /// With `durable`, every append and rotation is synced before it returns.
     /// # Errors
     /// Returns lock, corruption and filesystem errors.
-    pub fn open(path: &Path, now: u64) -> io::Result<Self> {
+    pub fn open(path: &Path, now: u64, durable: bool) -> io::Result<Self> {
         LazyLock::force(&DESCRIBE);
         let span = info_span!("storage.open", path = %path.display(), files = Empty).entered();
         let dir = Directory::open(path)?;
-        let list = SegmentId::scan(&dir.path)?;
+        let list = Entry::scan(&dir.path)?;
         span.record("files", list.len());
-        let start = list.iter().rposition(|id| id.base).unwrap_or(0);
+        let start = list.iter().rposition(|entry| entry.id.base).unwrap_or(0);
         let mut log = Self {
             dir,
             segments: Table::default(),
@@ -62,35 +74,67 @@ impl Log {
             hint: Hint::default(),
             buffer: Vec::new(),
             failed: false,
+            durable,
+            pending: VecDeque::new(),
+            gate: Arc::default(),
         };
-        for (i, &id) in list.iter().enumerate().skip(start) {
-            if !id.base && log.last.checked_add(1) != Some(id.number) {
+        for (i, &entry) in list.iter().enumerate().skip(start) {
+            let id = entry.id;
+            // A tail behind a segment that is not a log cannot come from a crash.
+            if !id.base && log.last.checked_add(1) != Some(id.number)
+                || entry.after.is_some() && log.segments.active().is_none_or(|s| s.id().base)
+            {
                 return Err(CORRUPT.into());
             }
-            let active = !id.base && i + 1 == list.len();
-            let file =
-                File::options().read(true).append(active).open(log.dir.path.join(id.filename()))?;
+            let next = list.get(i + 1).map(|next| next.after);
+            // Unless a plain segment follows, the log may be unsealed.
+            let writable = !id.base && next != Some(None);
+            // An earlier iteration made the predecessor durable and renamed this.
+            let path = log.dir.path.join(id.filename());
+            let file = File::options().read(true).append(writable).open(path)?;
             let segment = Segment::new(id, file);
-            if active {
-                log.recover(&segment, now)?;
+            if writable {
+                log.recover(&segment, next.flatten(), now)?;
             } else {
                 segment.seal()?;
                 log.replay(&segment, now)?;
             }
+            let end = log.end;
             log.segments.push(Some(Arc::new(segment)));
             log.last = id.number;
+            let Some(expected) = next.flatten().filter(|_| writable) else { continue };
+            if end == expected {
+                let hint = std::mem::take(&mut log.hint);
+                let segment = log.segments.active().expect("just pushed").clone();
+                Pending { segment, hint, len: end }.seal(&log.dir.path)?;
+                continue;
+            }
+            // Power failed before this log was durable. Drop newer logs first,
+            // newest first, so another crash leaves the same situation.
+            warn!(number = id.number, end, expected, "Discarded logs after an unsynced one");
+            for later in list[i + 1..].iter().rev() {
+                later.remove(&log.dir.path)?;
+            }
+            log.dir.lock.sync_all()?;
+            break;
         }
         info!(keys = log.index.len(), "Recovered database");
-        if list.last().is_none_or(|id| id.base) {
-            log.rotate()?;
+        if log.segments.active().is_none_or(|segment| segment.id().base) {
+            log.create(None)?;
         }
         Ok(log)
     }
 
-    /// Rebuild the index from the active log, truncating a torn final append.
+    /// Rebuild the index from a log that may not have been sealed, truncating
+    /// a torn final append. `expected` is its full length when a tail knows it.
     /// # Errors
     /// Returns corruption, truncation and filesystem errors.
-    pub fn recover(&mut self, segment: &Segment, now: u64) -> io::Result<()> {
+    pub fn recover(
+        &mut self,
+        segment: &Segment,
+        expected: Option<u64>,
+        now: u64,
+    ) -> io::Result<()> {
         let map = Segment::map(segment.file())?;
         let _span = debug_span!("storage.recover", bytes = map.len()).entered();
         let slot = self.segments.next();
@@ -103,13 +147,17 @@ impl Log {
         let (end, len) = (records.end() as u64, map.len() as u64);
         // The mapping must be gone before its file shrinks.
         drop(map);
+        self.end = end;
+        // A log of full length holds only whole frames, so this one is damaged.
+        if expected.is_some_and(|expected| len > expected || (len == expected && end < len)) {
+            return Err(CORRUPT.into());
+        }
         if end < len {
             warn!(bytes = len - end, "Truncated a torn final append");
             counter!(TORN_TAILS).increment(1);
             segment.file().set_len(end)?;
             segment.file().sync_data()?;
         }
-        self.end = end;
         Ok(())
     }
 
@@ -157,43 +205,41 @@ impl Log {
         if records.end() == frames.len() { Ok(()) } else { Err(CORRUPT.into()) }
     }
 
-    /// Seal the active log and open the next numbered one.
+    /// Switch to the next numbered log. The old one is made durable now when
+    /// the log is `durable`, and otherwise queued for a [`crate::Sealer`].
+    /// `reserve` leaves a slot for a checkpoint between the two.
     /// # Errors
     /// Returns sync, creation and directory errors.
-    pub fn rotate(&mut self) -> io::Result<()> {
-        self.seal()?;
-        self.create()
-    }
-
-    /// Persist and map the last segment, if any, and write its hint.
-    /// # Errors
-    /// Returns sync and mapping errors. A hint that cannot be written is skipped.
-    pub fn seal(&mut self) -> io::Result<()> {
-        let Some(old) = self.segments.active() else { return Ok(()) };
-        let _span = debug_span!("storage.seal", number = old.id().number).entered();
-        old.file().sync_all()?;
-        old.seal()?;
-        // A checkpoint gets its hint from the merge that wrote it.
-        if !old.id().base
-            && let Err(error) = self.hint.save(&self.dir.path.join(old.id().hint()), self.end)
-        {
-            warn!(%error, number = old.id().number, "Skipped writing a hint file");
+    pub fn rotate(&mut self, reserve: bool) -> io::Result<()> {
+        let segment = self.segments.active().expect("active log").clone();
+        let pending = Pending { segment, hint: std::mem::take(&mut self.hint), len: self.end };
+        if reserve {
+            self.segments.push(None);
         }
+        self.create(Some(self.end))?;
+        if self.durable {
+            return pending.seal(&self.dir.path);
+        }
+        self.pending.push_back(pending);
+        gauge!(UNSEALED).set(f64::from(u32::try_from(self.pending.len()).expect("bounded")));
         Ok(())
     }
 
-    /// Create the next numbered log and make it active.
+    /// Create the next numbered log and make it active. `after` is the length
+    /// of a predecessor that is not durable; without one the directory is synced.
     /// # Errors
     /// Returns creation and directory errors.
-    pub fn create(&mut self) -> io::Result<()> {
+    pub fn create(&mut self, after: Option<u64>) -> io::Result<()> {
         let id = SegmentId { number: self.last.checked_add(1).ok_or(CORRUPT)?, base: false };
         let _span = debug_span!("storage.create", number = id.number).entered();
         let file = File::options()
             .read(true)
             .append(true)
             .create_new(true)
-            .open(self.dir.path.join(id.filename()))?;
-        self.dir.lock.sync_all()?;
+            .open(self.dir.path.join(Entry { id, after }.filename()))?;
+        if after.is_none() {
+            self.dir.lock.sync_all()?;
+        }
         self.segments.push(Some(Arc::new(Segment::new(id, file))));
         self.last = id.number;
         self.end = 0;
@@ -201,21 +247,58 @@ impl Log {
         Ok(())
     }
 
-    /// Seal everything written so far as the input of a [`Merge`], reserving a
-    /// slot for its checkpoint in front of the new active log.
+    /// Rotate so that everything written so far becomes the input of a
+    /// [`Merge`], reserving a slot for its checkpoint in front of the new log.
     /// # Errors
     /// Returns rotation errors, after which the database must be reopened.
     pub fn split(&mut self) -> io::Result<Merge> {
         self.ready()?;
         self.failed = true;
-        self.seal()?;
         let sources = self.segments.segments();
         let slot = self.segments.next();
         let id = SegmentId { number: self.last, base: true };
-        self.segments.push(None);
-        self.create()?;
+        self.rotate(true)?;
         self.failed = false;
         Ok(Merge::new(self.dir.path.clone(), id, slot, sources))
+    }
+
+    /// The lock that keeps logs sealed one at a time and in order.
+    #[must_use]
+    pub fn gate(&self) -> Arc<Mutex<()>> {
+        self.gate.clone()
+    }
+
+    /// The number of rotated logs that are not durable yet.
+    #[must_use]
+    pub fn backlog(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The oldest log number that is not durable yet.
+    /// # Errors
+    /// Fails if an earlier write requires recovery.
+    pub fn unsealed(&self) -> io::Result<Option<u64>> {
+        self.ready()?;
+        Ok(self.pending.front().map(|pending| pending.segment.id().number))
+    }
+
+    /// Hand out the oldest rotated log and the directory it is in. It stays
+    /// queued until [`Log::finish_seal`].
+    /// # Errors
+    /// Fails if an earlier write requires recovery.
+    pub fn begin_seal(&mut self) -> io::Result<Option<(Pending, PathBuf)>> {
+        self.ready()?;
+        Ok(self.pending.front_mut().map(|front| {
+            let hint = std::mem::take(&mut front.hint);
+            let pending = Pending { segment: front.segment.clone(), hint, len: front.len };
+            (pending, self.dir.path.clone())
+        }))
+    }
+
+    /// Forget the oldest rotated log, which is now durable.
+    pub fn finish_seal(&mut self) {
+        self.pending.pop_front().expect("one seal at a time");
+        gauge!(UNSEALED).set(f64::from(u32::try_from(self.pending.len()).expect("bounded")));
     }
 
     /// Drain `staged` records of the segment at `slot`, keeping those the
@@ -293,15 +376,7 @@ impl Log {
         Ok(())
     }
 
-    /// Persist preceding appends.
-    /// # Errors
-    /// Returns sync errors or an uncertain write outcome.
-    pub fn sync(&self) -> io::Result<()> {
-        self.active()?.file().sync_data()
-    }
-
-    /// Append one atomic frame, rotating at `limit` bytes and optionally
-    /// syncing it. The index is built in the same pass that encodes the frame,
+    /// Append one atomic frame, rotating at `limit` bytes. The index is built in the same pass that encodes the frame,
     /// so no commit is ever parsed twice.
     /// # Errors
     /// Rejects empty, invalid or oversized commits. Reopen after a write or
@@ -311,7 +386,6 @@ impl Log {
         changes: impl Iterator<Item = Change<'a>>,
         now: u64,
         limit: u64,
-        sync: bool,
     ) -> io::Result<()> {
         let span = trace_span!("storage.append", bytes = Empty, rotated = Empty).entered();
         self.ready()?;
@@ -324,12 +398,12 @@ impl Log {
         histogram!(FRAME_BYTES).record(f64::from(frame_bytes));
         self.failed = true;
         if self.end > 0 && self.end + self.buffer.len() as u64 > limit {
-            self.rotate()?;
+            self.rotate(false)?;
             span.record("rotated", true);
         }
         let mut file = self.segments.active().expect("active log").file();
         file.write_all(&self.buffer)?;
-        if sync {
+        if self.durable {
             file.sync_data()?;
         }
         let slot = self.segments.next() - 1;
