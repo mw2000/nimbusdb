@@ -18,6 +18,8 @@ fn main() -> std::io::Result<()> {
 
 Writes go to the OS page cache by default. Call `sync()` to flush them to disk, or enable `Options::sync_on_commit` for every write.
 
+Every operation emits a tracing span, and counters and latency histograms are recorded under the `nimbusdb.*` and `nimbusdb_storage.*` metrics. See `crates/core/examples/telemetry.rs` for a Prometheus exporter and optional OTLP setup.
+
 NimbusDB is experimental. Use a dedicated directory. It can't read databases created by the old Go implementation.
 
 You can [report bugs and request features](https://github.com/mw2000/nimbusdb/issues) on GitHub.

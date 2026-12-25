@@ -15,6 +15,14 @@ nimbusdb-storage = { path = "crates/storage" }
 crc32fast = "1.5"
 fastrand = "2"
 tempfile = "3"
+metrics = "0.24"
+tracing = "0.1"
+metrics-exporter-prometheus = { version = "0.17", default-features = false, features = ["http-listener"] }
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
+tracing-opentelemetry = { version = "0.32", default-features = false }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

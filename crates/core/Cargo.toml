@@ -8,9 +8,17 @@ rust-version.workspace = true
 
 [dependencies]
 nimbusdb-storage.workspace = true
+metrics.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+metrics-exporter-prometheus.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 
 [[bench]]
 name = "throughput"
