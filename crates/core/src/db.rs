@@ -96,12 +96,20 @@ impl Db {
         (self.options.clock)()
     }
 
+    /// The absolute deadline, in clock nanoseconds, of a lifetime starting at
+    /// `now`.
+    /// # Errors
+    /// Rejects deadlines the clock cannot represent.
+    pub fn deadline(now: u64, ttl: Duration) -> io::Result<u64> {
+        let ns = u64::try_from(ttl.as_nanos()).map_err(|_| ErrorKind::InvalidInput)?;
+        now.checked_add(ns).ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+
     /// The absolute deadline, in clock nanoseconds, of a lifetime starting now.
     /// # Errors
     /// Rejects deadlines the clock cannot represent.
     pub fn expiry(&self, ttl: Duration) -> io::Result<u64> {
-        let ns = u64::try_from(ttl.as_nanos()).map_err(|_| ErrorKind::InvalidInput)?;
-        (self.options.clock)().checked_add(ns).ok_or_else(|| ErrorKind::InvalidInput.into())
+        Db::deadline(self.now(), ttl)
     }
 
     /// Set a value for [`DEFAULT_TTL`].
@@ -122,9 +130,10 @@ impl Db {
             otel.status_code = Empty
         );
         Observe::measure("set", span, || {
-            let change = Change { key, value: Some(value), expiry: self.expiry(ttl)? };
+            let now = self.now();
+            let change = Change { key, value: Some(value), expiry: Db::deadline(now, ttl)? };
             change.size()?;
-            self.commit(std::iter::once(change))
+            self.commit_at(now, std::iter::once(change))
         })
     }
 
@@ -145,8 +154,21 @@ impl Db {
     /// # Errors
     /// On append or sync failure, reopen to resolve the commit outcome.
     pub fn commit<'a>(&self, changes: impl Iterator<Item = Change<'a>> + Clone) -> io::Result<()> {
+        self.commit_at(self.now(), changes)
+    }
+
+    /// Publish an iterator of changes as one atomic frame at the fixed clock
+    /// reading `now`, so a caller that already read the clock does not pay for
+    /// a second read. Emits one watch event per changed key and disconnects
+    /// the watcher on a full queue.
+    /// # Errors
+    /// On append or sync failure, reopen to resolve the commit outcome.
+    pub fn commit_at<'a>(
+        &self,
+        now: u64,
+        changes: impl Iterator<Item = Change<'a>> + Clone,
+    ) -> io::Result<()> {
         let mut log = self.log.write().expect("writer panicked");
-        let now = (self.options.clock)();
         let mut events = Vec::new();
         let watch = self.watch.read().expect("watcher panicked");
         let commit = self.sequence.load(Ordering::Relaxed);
@@ -162,6 +184,8 @@ impl Db {
         }
         log.append(changes, now, self.options.segment_bytes, self.options.sync_on_commit)?;
         self.sequence.fetch_add(1, Ordering::Relaxed);
+        // One commit is one event batch; keys arrive in byte order.
+        events.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         let mut disconnect = false;
         if let Some(tx) = watch.as_ref() {
             for event in events {

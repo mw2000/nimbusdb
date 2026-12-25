@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 nimbusdb-storage.workspace = true
+ahash.workspace = true
 metrics.workspace = true
 tracing.workspace = true
 

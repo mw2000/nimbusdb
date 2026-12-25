@@ -1,11 +1,12 @@
 //! Atomic multi-key commits with read-through staging. Last write wins per
 //! key; dropping a batch rolls it back.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{self};
 use std::time::Duration;
 
+use ahash::RandomState;
 use nimbusdb_storage::{Change, Frame};
 use tracing::debug_span;
 use tracing::field::Empty;
@@ -20,18 +21,20 @@ pub struct Pending {
 }
 
 /// An atomic write batch. Reads fall through to the current database, not a
-/// snapshot, so staged changes are visible before commit.
+/// snapshot, so staged changes are visible before commit. The clock is read
+/// once per batch and every staged lifetime starts from that reading.
 pub struct Batch<'a> {
     db: &'a Db,
-    pending: BTreeMap<Vec<u8>, Pending>,
+    pending: HashMap<Vec<u8>, Pending, RandomState>,
     bytes: usize,
+    start: Option<u64>,
 }
 
 impl<'a> Batch<'a> {
     /// Start a batch against `db`.
     #[must_use]
     pub fn new(db: &'a Db) -> Self {
-        Self { db, pending: BTreeMap::new(), bytes: 0 }
+        Self { db, pending: HashMap::with_hasher(RandomState::new()), bytes: 0, start: None }
     }
 
     /// Stage a value for [`DEFAULT_TTL`].
@@ -45,7 +48,8 @@ impl<'a> Batch<'a> {
     /// # Errors
     /// Rejects oversized records, batches over 8 MiB, or deadline overflow.
     pub fn set_with_ttl(&mut self, key: &[u8], value: &[u8], ttl: Duration) -> io::Result<()> {
-        self.stage(Change { key, value: Some(value), expiry: self.db.expiry(ttl)? })
+        let start = *self.start.get_or_insert_with(|| self.db.now());
+        self.stage(Change { key, value: Some(value), expiry: Db::deadline(start, ttl)? })
     }
 
     /// Stage a tombstone.

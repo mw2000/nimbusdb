@@ -6,6 +6,9 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
+use ahash::RandomState;
+use memmap2::Mmap;
+
 use crate::frame::{CORRUPT, Change};
 
 // Keep small values in the same space as a positioned read descriptor.
@@ -68,18 +71,30 @@ impl Location {
         self.expiry
     }
 
-    /// Read the value into `out`, replacing its contents.
+    /// Read the value into `out`, replacing its contents. Sealed segments are
+    /// read from their memory mapping; the active segment falls back to a
+    /// positioned read because it may have grown past its mapping.
     /// # Errors
     /// Returns positioned read or checksum failures.
-    pub fn load(&self, files: &[File], out: &mut Vec<u8>) -> io::Result<()> {
+    pub fn load(&self, files: &[File], maps: &[Option<Mmap>], out: &mut Vec<u8>) -> io::Result<()> {
         match &self.storage {
             Storage::Inline { bytes, len } => {
                 out.clear();
                 out.extend_from_slice(&bytes[..usize::from(*len)]);
             }
             Storage::Disk { file, offset, len, crc } => {
-                out.resize(usize::from(*len), 0);
-                files[*file as usize].read_exact_at(out, *offset)?;
+                out.clear();
+                let slot = *file as usize;
+                let end = *offset + u64::from(*len);
+                if let Some(map) = maps.get(slot).and_then(Option::as_ref) {
+                    let start = usize::try_from(*offset).map_err(|_| CORRUPT)?;
+                    let end = usize::try_from(end).map_err(|_| CORRUPT)?;
+                    let bytes = map.get(start..end).ok_or(CORRUPT)?;
+                    out.extend_from_slice(bytes);
+                } else {
+                    out.resize(usize::from(*len), 0);
+                    files[slot].read_exact_at(out, *offset)?;
+                }
                 if crc32fast::hash(out) != *crc {
                     return Err(CORRUPT.into());
                 }
@@ -98,17 +113,18 @@ impl Location {
     }
 }
 
-/// A hash map from key to the location of its live value.
+/// A hash map from key to the location of its live value. Hashing is keyed
+/// per process, so untrusted keys cannot force collisions.
 #[derive(Default)]
 pub struct Index {
-    map: HashMap<Box<[u8]>, Location>,
+    map: HashMap<Box<[u8]>, Location, RandomState>,
 }
 
 impl Index {
     /// An empty index.
     #[must_use]
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self { map: HashMap::with_hasher(RandomState::new()) }
     }
 
     /// The number of indexed keys, live and expired.

@@ -30,12 +30,15 @@ impl Frame {
         Ok(())
     }
 
-    /// Encode changes into `out`, replacing its contents.
+    /// Encode changes into `out`, replacing its contents, calling `on_record`
+    /// with each change and the byte offset of its value within the frame
+    /// body, measured from the end of the header.
     /// # Errors
     /// Rejects empty commits, invalid records and bodies over [`Frame::LIMIT`].
     pub fn encode<'a>(
         out: &mut Vec<u8>,
         changes: impl Iterator<Item = Change<'a>>,
+        mut on_record: impl FnMut(Change<'a>, u64),
     ) -> io::Result<()> {
         out.clear();
         out.extend_from_slice(b"NDB1");
@@ -51,6 +54,8 @@ impl Frame {
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(&change.expiry.to_le_bytes());
             out.extend_from_slice(change.key);
+            let value_offset = (out.len() - Self::HEADER) as u64;
+            on_record(change, value_offset);
             out.extend_from_slice(value);
         }
         let body = &out[Self::HEADER..];

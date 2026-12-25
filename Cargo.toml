@@ -15,6 +15,8 @@ nimbusdb-storage = { path = "crates/storage" }
 crc32fast = "1.5"
 fastrand = "2"
 tempfile = "3"
+ahash = "0.8"
+memmap2 = "0.9"
 metrics = "0.24"
 tracing = "0.1"
 metrics-exporter-prometheus = { version = "0.17", default-features = false, features = ["http-listener"] }
