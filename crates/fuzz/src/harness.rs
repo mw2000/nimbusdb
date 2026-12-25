@@ -7,6 +7,45 @@ use std::sync::Arc;
 use fastrand::Rng;
 use nimbusdb::Options;
 
+/// Fuzz recovery from a damaged hint: cut it at every point, then apply
+/// `cases` random byte changes. Hints are advisory, so opening must always
+/// succeed with exactly the committed data.
+/// # Errors
+/// Returns recovery or assertion failures.
+pub fn fuzz_hints(seed: u64, cases: usize) -> io::Result<()> {
+    let mut rng = Rng::with_seed(seed);
+    let dir = tempfile::tempdir()?;
+    let options = Options { clock: Arc::new(|| 123), ..Options::default() };
+    let open = || options.clone().open(dir.path());
+    let db = open()?;
+    db.set(b"disk", &[1; 900])?;
+    db.set(b"inline", &[2; 9])?;
+    db.set(b"", &[3; 400])?;
+    db.compact()?;
+    let expected = db.scan(b"")?;
+    drop(db);
+    let path = dir.path().join("00000000000000000001.base.hint");
+    let hint = fs::read(&path)?;
+    let check = |bytes: &[u8], what: &str| -> io::Result<()> {
+        fs::remove_file(&path)?;
+        fs::write(&path, bytes)?;
+        assert_eq!(open()?.scan(b"")?, expected, "seed={seed} {what}");
+        Ok(())
+    };
+    for cut in 0..=hint.len() {
+        check(&hint[..cut], &format!("cut={cut}"))?;
+    }
+    for case in 0..cases {
+        let mut input = hint.clone();
+        for _ in 0..rng.usize(1..6) {
+            let i = rng.usize(..input.len());
+            input[i] = rng.u8(..);
+        }
+        check(&input, &format!("case={case}"))?;
+    }
+    Ok(())
+}
+
 /// Fuzz recovery from a known prefix and frame: every cut point first, then
 /// `cases` random mutations. Accepted corruption must recover to a stable
 /// snapshot; rejected corruption must be left untouched on disk.
@@ -89,11 +128,16 @@ pub fn fuzz(seed: u64, cases: usize) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzz;
+    use super::{fuzz, fuzz_hints};
     use std::io;
 
     #[test]
     fn adversarial_recovery() -> io::Result<()> {
         fuzz(713, 2000)
+    }
+
+    #[test]
+    fn damaged_hints() -> io::Result<()> {
+        fuzz_hints(713, 500)
     }
 }

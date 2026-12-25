@@ -111,7 +111,7 @@ fn failed_checkpoint_publication_keeps_old_offsets() -> io::Result<()> {
     db.set(b"k", &[1; 128])?;
     db.set(b"k", &[2; 33])?;
     // A directory at the target forces rename to fail after writing the checkpoint.
-    let obstacle = dir.path().join("00000000000000000002.base");
+    let obstacle = dir.path().join("00000000000000000001.base");
     fs::create_dir(&obstacle)?;
     assert!(db.compact().is_err());
     fs::remove_dir(obstacle)?;
@@ -122,6 +122,72 @@ fn failed_checkpoint_publication_keeps_old_offsets() -> io::Result<()> {
     assert_eq!(db.scan(b"")?, expected);
     drop(db);
     assert_eq!(Db::open(dir.path())?.scan(b"")?, expected);
+    Ok(())
+}
+
+#[test]
+fn hints_are_optional_and_never_trusted_blindly() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let open = || Options { segment_bytes: 8 << 10, ..Options::default() }.open(dir.path());
+    let db = open()?;
+    for i in 0..64u8 {
+        db.set(&[i % 40], &[i; 1000])?;
+        db.set(b"small", &[i; 3])?;
+    }
+    db.delete(&[7])?;
+    let expected = db.scan(b"")?;
+    drop(db);
+    let hints = || -> io::Result<Vec<_>> {
+        let mut paths = fs::read_dir(dir.path())?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.retain(|path| path.extension().is_some_and(|ext| ext == "hint"));
+        Ok(paths)
+    };
+    assert!(hints()?.len() > 4, "sealed logs have hints");
+    assert_eq!(open()?.scan(b"")?, expected);
+    // Every kind of damage falls back to the segment itself.
+    for (i, path) in hints()?.iter().enumerate() {
+        let mut bytes = fs::read(path)?;
+        match i % 4 {
+            0 => fs::remove_file(path)?,
+            1 => fs::write(path, &bytes[..bytes.len() / 2])?,
+            2 => fs::write(path, b"")?,
+            _ => {
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 1;
+                fs::write(path, bytes)?;
+            }
+        }
+    }
+    let db = open()?;
+    assert_eq!(db.scan(b"")?, expected);
+    db.compact()?;
+    assert_eq!(hints()?.len(), 1, "only the checkpoint keeps a hint");
+    drop(db);
+    Ok(())
+}
+
+#[test]
+fn hint_left_by_a_crashed_rotation_is_ignored() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let open = || Options { segment_bytes: 4096, ..Options::default() }.open(dir.path());
+    let hint = dir.path().join("00000000000000000001.log.hint");
+    let db = open()?;
+    db.set(b"a", &[1; 3000])?;
+    db.set(b"b", &[2; 3000])?;
+    drop(db);
+    let stale = fs::read(&hint)?;
+    // Crash after writing the hint but before creating the next log, so the
+    // hinted log becomes active again and grows.
+    fs::remove_file(dir.path().join("00000000000000000002.log"))?;
+    let db = open()?;
+    db.set(b"a", &[3; 500])?;
+    db.set(b"b", &[4; 3000])?;
+    drop(db);
+    fs::write(&hint, stale)?;
+    let expected = [(b"a".to_vec(), vec![3; 500]), (b"b".to_vec(), vec![4; 3000])];
+    assert_eq!(open()?.scan(b"")?, expected);
     Ok(())
 }
 

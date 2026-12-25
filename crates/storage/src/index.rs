@@ -2,19 +2,18 @@
 //! sixteen bytes or fewer are stored inline to skip positioned reads.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 
 use ahash::RandomState;
-use memmap2::Mmap;
 
 use crate::frame::{CORRUPT, Change};
+use crate::segment::Table;
 
-// Keep small values in the same space as a positioned read descriptor.
-const INLINE: usize = 16;
+/// The longest value kept in the index, sized to match a disk descriptor.
+pub const INLINE: usize = 16;
 
 /// Where a live value is stored.
+#[derive(Clone, Copy)]
 pub enum Storage {
     /// The value bytes, zero padded, small enough to skip positioned reads.
     Inline {
@@ -25,7 +24,7 @@ pub enum Storage {
     },
     /// A positioned read into a segment, protected by a checksum.
     Disk {
-        /// The segment slot in the open file list.
+        /// The segment slot in the open [`Table`].
         file: u32,
         /// The byte offset of the value.
         offset: u64,
@@ -39,24 +38,20 @@ pub enum Storage {
 impl Storage {
     /// Choose inline storage for small values, checksummed disk storage otherwise.
     #[must_use]
-    pub fn new(file: usize, offset: u64, value: &[u8]) -> Self {
+    pub fn new(file: u32, offset: u64, value: &[u8]) -> Self {
         let len = u16::try_from(value.len()).expect("bounded value");
         if value.len() <= INLINE {
             let mut bytes = [0; INLINE];
             bytes[..value.len()].copy_from_slice(value);
             Self::Inline { bytes, len }
         } else {
-            Self::Disk {
-                file: u32::try_from(file).expect("open descriptor limit"),
-                offset,
-                len,
-                crc: crc32fast::hash(value),
-            }
+            Self::Disk { file, offset, len, crc: crc32fast::hash(value) }
         }
     }
 }
 
 /// The expiry and storage of one live value.
+#[derive(Clone, Copy)]
 pub struct Location {
     expiry: u64,
     storage: Storage,
@@ -65,51 +60,85 @@ pub struct Location {
 const _: () = assert!(size_of::<Location>() <= 32);
 
 impl Location {
+    /// A value that lives in `storage` until `expiry`.
+    #[must_use]
+    pub fn new(expiry: u64, storage: Storage) -> Self {
+        Self { expiry, storage }
+    }
+
+    /// Where `change` puts its value when written to slot `file` with the
+    /// value at `offset`, or `None` for a tombstone.
+    #[must_use]
+    pub fn of(change: Change<'_>, file: u32, offset: u64) -> Option<Self> {
+        Some(Self::new(change.expiry, Storage::new(file, offset, change.value?)))
+    }
+
     /// The absolute Unix time in nanoseconds when this value stops being live.
     #[must_use]
     pub fn expiry(&self) -> u64 {
         self.expiry
     }
 
-    /// Read the value into `out`, replacing its contents. Sealed segments are
-    /// read from their memory mapping; the active segment falls back to a
-    /// positioned read because it may have grown past its mapping.
+    /// Where the value bytes are.
+    #[must_use]
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// The value length.
+    #[must_use]
+    pub fn len(&self) -> u16 {
+        match self.storage {
+            Storage::Inline { len, .. } | Storage::Disk { len, .. } => len,
+        }
+    }
+
+    /// Whether the value has no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The same value stored elsewhere. Inline values have no address.
+    #[must_use]
+    pub fn at(mut self, slot: u32, target: u64) -> Self {
+        if let Storage::Disk { file, offset, .. } = &mut self.storage {
+            (*file, *offset) = (slot, target);
+        }
+        self
+    }
+
+    /// Whether this is the value of the record `change` at (`file`, `offset`).
+    /// Inline locations do not know their record, so equal contents match:
+    /// copying an equal record twice is harmless.
+    #[must_use]
+    pub fn matches(&self, change: Change<'_>, file: u32, offset: u64) -> bool {
+        match &self.storage {
+            Storage::Inline { bytes, len } => {
+                self.expiry == change.expiry && change.value == Some(&bytes[..usize::from(*len)])
+            }
+            Storage::Disk { file: slot, offset: at, .. } => (*slot, *at) == (file, offset),
+        }
+    }
+
+    /// Read the value into `out`, replacing its contents.
     /// # Errors
-    /// Returns positioned read or checksum failures.
-    pub fn load(&self, files: &[File], maps: &[Option<Mmap>], out: &mut Vec<u8>) -> io::Result<()> {
+    /// Returns read or checksum failures.
+    pub fn load(&self, segments: &Table, out: &mut Vec<u8>) -> io::Result<()> {
         match &self.storage {
             Storage::Inline { bytes, len } => {
                 out.clear();
                 out.extend_from_slice(&bytes[..usize::from(*len)]);
             }
             Storage::Disk { file, offset, len, crc } => {
-                out.clear();
-                let slot = *file as usize;
-                let end = *offset + u64::from(*len);
-                if let Some(map) = maps.get(slot).and_then(Option::as_ref) {
-                    let start = usize::try_from(*offset).map_err(|_| CORRUPT)?;
-                    let end = usize::try_from(end).map_err(|_| CORRUPT)?;
-                    let bytes = map.get(start..end).ok_or(CORRUPT)?;
-                    out.extend_from_slice(bytes);
-                } else {
-                    out.resize(usize::from(*len), 0);
-                    files[slot].read_exact_at(out, *offset)?;
-                }
+                let segment = segments.get(*file).ok_or(CORRUPT)?;
+                segment.read(*offset, usize::from(*len), out)?;
                 if crc32fast::hash(out) != *crc {
                     return Err(CORRUPT.into());
                 }
             }
         }
         Ok(())
-    }
-
-    /// Point a disk value at its compacted home on segment zero. Inline values
-    /// never move.
-    pub fn relocate(&mut self, offset: u64) {
-        if let Storage::Disk { file, offset: at, .. } = &mut self.storage {
-            *file = 0;
-            *at = offset;
-        }
     }
 }
 
@@ -139,20 +168,29 @@ impl Index {
         self.map.is_empty()
     }
 
-    /// Point `key` at `change`'s value, or forget the key when the change is a
-    /// tombstone or already expired.
-    pub fn apply(&mut self, file: usize, offset: u64, change: Change<'_>, now: u64) {
-        let Some(value) = change.value.filter(|_| change.expiry > now) else {
-            self.map.remove(change.key);
+    /// Make room for `additional` keys.
+    pub fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    /// Point `key` at `location`, or forget the key when it was deleted or the
+    /// location already expired.
+    pub fn apply(&mut self, key: &[u8], location: Option<Location>, now: u64) {
+        let Some(location) = location.filter(|loc| loc.expiry() > now) else {
+            self.map.remove(key);
             return;
         };
-        let location =
-            Location { expiry: change.expiry, storage: Storage::new(file, offset, value) };
-        if let Some(old) = self.map.get_mut(change.key) {
+        if let Some(old) = self.map.get_mut(key) {
             *old = location;
         } else {
-            self.map.insert(change.key.into(), location);
+            self.map.insert(key.into(), location);
         }
+    }
+
+    /// The location of `key`, even when expired.
+    #[must_use]
+    pub fn peek(&self, key: &[u8]) -> Option<&Location> {
+        self.map.get(key)
     }
 
     /// The live location of `key`, or `None` when missing or expired.
@@ -174,13 +212,20 @@ impl Index {
         keys
     }
 
-    /// Every key and location, including expired ones, in map order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Box<[u8]>, &mut Location)> {
-        self.map.iter_mut()
+    /// Point `key` at its copy in the checkpoint at `slot`, unless a write
+    /// newer than the checkpoint already replaced it.
+    pub fn relocate(&mut self, key: &[u8], slot: u32, target: u64) {
+        if let Some(location) = self.map.get_mut(key)
+            && matches!(location.storage, Storage::Disk { file, .. } if file < slot)
+        {
+            *location = location.at(slot, target);
+        }
     }
 
-    /// Forget expired entries.
-    pub fn retain_live(&mut self, now: u64) {
-        self.map.retain(|_, loc| loc.expiry() > now);
+    /// Forget `key` if it expired by `now`.
+    pub fn expire(&mut self, key: &[u8], now: u64) {
+        if self.map.get(key).is_some_and(|loc| loc.expiry() <= now) {
+            self.map.remove(key);
+        }
     }
 }

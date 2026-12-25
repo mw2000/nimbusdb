@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::harness::fuzz;
+use crate::harness::{fuzz, fuzz_hints};
 
 /// Usage text printed when arguments are missing or malformed.
 pub const USAGE: &str = "usage: fuzz [seed] [cases]";
@@ -40,6 +40,7 @@ impl Args {
     /// # Errors
     /// Returns recovery or assertion failures.
     pub fn run(&self) -> io::Result<()> {
-        fuzz(self.seed, self.cases)
+        fuzz(self.seed, self.cases)?;
+        fuzz_hints(self.seed, self.cases)
     }
 }

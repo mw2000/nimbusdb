@@ -4,4 +4,4 @@ mod args;
 pub use args::{Args, USAGE};
 
 mod harness;
-pub use harness::fuzz;
+pub use harness::{fuzz, fuzz_hints};

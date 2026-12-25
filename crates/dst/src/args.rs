@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::simulation::simulate;
+use crate::simulation::Simulation;
 
 /// Usage text printed when arguments are missing or malformed.
 pub const USAGE: &str = "usage: sim [seed] [steps]";
@@ -40,6 +40,6 @@ impl Args {
     /// # Errors
     /// Returns model or storage assertion failures.
     pub fn run(&self) -> io::Result<()> {
-        simulate(self.seed, self.steps)
+        Simulation::new(self.seed)?.run(self.steps)
     }
 }

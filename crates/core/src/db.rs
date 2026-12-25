@@ -3,13 +3,12 @@
 
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nimbusdb_storage::{Change, Log};
+use nimbusdb_storage::{Change, Log, Merge};
 use tracing::field::Empty;
 use tracing::{debug_span, info_span};
 
@@ -30,6 +29,9 @@ pub struct Options {
     pub segment_bytes: u64,
     /// Wait for the filesystem to persist each commit before acknowledging it.
     pub sync_on_commit: bool,
+    /// How many records [`Db::compact`] examines per lock hold. Smaller values
+    /// shorten the longest wait it causes; larger ones finish it sooner.
+    pub compact_records: usize,
     /// Nanoseconds since the Unix epoch. Supply a monotonic virtual clock for simulation.
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -39,6 +41,7 @@ impl Default for Options {
         Self {
             segment_bytes: 64 << 20,
             sync_on_commit: false,
+            compact_records: 512,
             clock: Arc::new(|| {
                 let elapsed =
                     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch");
@@ -51,7 +54,7 @@ impl Default for Options {
 impl Options {
     /// Open or create a dedicated database directory with an exclusive process lock.
     /// # Errors
-    /// Rejects zero segment size, foreign files, corruption, lock conflicts and I/O errors.
+    /// Rejects a zero segment size or compaction chunk, foreign files, corruption, lock conflicts and I/O errors.
     pub fn open(self, path: impl AsRef<Path>) -> io::Result<Db> {
         let span = info_span!(
             "db.open",
@@ -60,13 +63,14 @@ impl Options {
             otel.status_code = Empty
         );
         Observe::measure("open", span, || {
-            if self.segment_bytes == 0 {
+            if self.segment_bytes == 0 || self.compact_records == 0 {
                 return Err(ErrorKind::InvalidInput.into());
             }
             let log = Log::open(path.as_ref(), (self.clock)())?;
             Ok(Db {
                 options: self,
                 log: RwLock::new(log),
+                merging: Mutex::new(()),
                 watch: RwLock::new(None),
                 sequence: AtomicU64::new(0),
             })
@@ -78,6 +82,7 @@ impl Options {
 pub struct Db {
     options: Options,
     log: RwLock<Log>,
+    merging: Mutex<()>,
     watch: RwLock<Option<SyncSender<Event>>>,
     sequence: AtomicU64,
 }
@@ -269,13 +274,25 @@ impl Db {
         Observe::measure("sync", span, || self.log.read().expect("writer panicked").sync())
     }
 
-    /// Replace obsolete records with a sealed checkpoint under the writer lock.
+    /// Replace obsolete records with a sealed checkpoint while reads and
+    /// writes continue. Everything committed before the call becomes durable.
     /// # Errors
-    /// Returns checksum or filesystem errors, including cleanup failures after publication.
+    /// See [`Self::compact_with`].
     pub fn compact(&self) -> io::Result<()> {
+        self.compact_with(|| Ok(()))
+    }
+
+    /// Compact, calling `pause` between steps while no lock is held. Sleep in
+    /// it to spread the work out, or return an error to cancel. It may use the
+    /// database but must not compact it, which would deadlock.
+    /// # Errors
+    /// Returns checksum or filesystem errors, or the error from `pause`. The
+    /// data is intact either way, and compacting again retries any cleanup.
+    pub fn compact_with(&self, pause: impl FnMut() -> io::Result<()>) -> io::Result<()> {
         let span = info_span!("db.compact", otel.status_code = Empty);
         Observe::measure("compact", span, || {
-            self.log.write().expect("writer panicked").compact((self.options.clock)())
+            let _merging = self.merging.lock().expect("compaction panicked");
+            Merge::run(&self.log, self.now(), self.options.compact_records, pause)
         })
     }
 
