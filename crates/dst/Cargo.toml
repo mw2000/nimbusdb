@@ -1,0 +1,20 @@
+[package]
+name = "nimbusdb-dst"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "sim"
+path = "src/main.rs"
+
+[dependencies]
+nimbusdb.workspace = true
+tempfile.workspace = true
+fastrand.workspace = true
+
+[lints]
+workspace = true

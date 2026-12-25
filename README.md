@@ -1,210 +1,48 @@
-## nimbusdb
-> WARNING: nimbusdb is in early stages of development; do not use this in production.
+# NimbusDB
 
-Persistent key-value store based on Bitcask paper.
+NimbusDB is an embedded key-value store for Unix, written in Rust and based on [Bitcask](https://riak.com/assets/bitcask-intro.pdf). It keeps your data in a local directory and runs inside your application.
 
-nimbusdb is a fast, lightweight, and scalable key-value store based on Bitcask.
+You can write several keys atomically, scan by prefix, and watch for changes. Keys expire after seven days by default. Use `set_with_ttl` to choose a different lifetime.
 
-nimbusdb maintains an active datafile to which data is written. When it crosses a threshold, the datafile is made inactive, and a new datafile is created.
-As time passes, expired or deleted keys take up space that is not useful. Hence, a process called `merge` is done to remove all expired or deleted keys and free up space.
+```rust
+use nimbusdb::Db;
 
-## Features
-<details>
-  <summary>
-  Thread-Safe
-  </summary>
-  All operations are thread-safe. Read and Write operations can handle multiple operations from multiple goroutines at the same time with consistency.
-</details>
-
-<details>
-  <summary>
-  Portable
-  </summary>
-  Data is extremely portable since it is only a bunch of files. All you have to do is move the folder and open an DB connection at that path.
-</details>
-
-<details>
-  <summary>
-  Custom Expiry
-  </summary>
-  Supports custom expiry for keys. Default expiry is 1 week.
-</details>
-
-<details>
-  <summary>
-  Supports Merge
-  </summary>
-  Supports `Merge` which can be called periodically to remove expired/deleted keys from disk and free-up space.
-</details>
-
-<details>
-  <summary>
-  Supports Batch operations
-  </summary>
-  Batch operations can be performed and committed to save to disk or rollbacked to discard the batch. Operations
-  cannot be performed once the batch is closed.
-</details>
-
-<details>
-  <summary>
-  Single disk-seek write
-  </summary>
-  Writes are just one disk seek since we're appending to the file.
-</details>
-
-<details>
-  <summary>
-  Block cache for faster reads.
-  </summary>
-  Blocks are cached for faster reads. Default size of an Block is 32KB.
-</details>
-
-## Usage
-#### Initialize db connection
-```go
-d, err := nimbusdb.Open(&nimbusdb.Options{Path: "/path/to/data/directory"})
-if err != nil {
-  // handle error
-}
-defer d.Close()
-```
-
-#### Set
-```go
-key, err := d.Set([]byte("key"), []byte("value"))
-if err != nil {
-  // handle error
+fn main() -> std::io::Result<()> {
+    let db = Db::open("data")?;
+    db.set(b"user:7", b"Ada")?;
+    db.sync()?;
+    assert_eq!(db.get(b"user:7")?, Some(b"Ada".to_vec()));
+    Ok(())
 }
 ```
 
-#### Set with ttl
-```go
-key, err := d.SetWithTTL([]byte("key"), []byte("value"), time.Second * 10)
-if err != nil {
-  // handle error
-}
+Writes go to the OS page cache by default. Call `sync()` to flush them to disk, or enable `Options::sync_on_commit` for every write.
+
+NimbusDB is experimental. Use a dedicated directory. It can't read databases created by the old Go implementation.
+
+You can [report bugs and request features](https://github.com/mw2000/nimbusdb/issues) on GitHub.
+
+#### Building
+
+NimbusDB needs Rust 1.90 or later.
+
+```bash
+git clone https://github.com/mw2000/nimbusdb.git
+cd nimbusdb
+cargo build --release -p nimbusdb
 ```
 
-#### Get
+#### Testing
 
-```go
-value, err := d.Get([]byte("key"))
-if err != nil {
-  // handle error
-}
+Run the workspace tests, deterministic simulator, end-to-end suite, and fuzzer:
+
+```bash
+cargo test --workspace
+cargo run --release --bin sim -- 271828 10000
+cargo run --release --bin e2e
+cargo run --release --bin fuzz -- 314159 20000
 ```
 
-#### Delete
+#### License
 
-```go
-key, err := d.Delete([]byte("key"))
-if err != nil {
-  // handle error
-}
-```
-
-#### Compaction
-
-**TODO**
-- [x] Merge
-- [ ] Hintfiles
-
-```go
-err := d.RunCompaction() // runs Merge
-if err != nil {
-  // handle error
-}
-```
-
-#### Batch Operations
-```go
-d, err := nimbusdb.Open(&nimbusdb.Options{Path: "/path/to/data/directory"})
-if err != nil {
-  // handle error
-}
-defer d.Close()
-b, err := d.NewBatch()
-if err != nil {
-  // handle error
-}
-defer b.Close()
-
-key, err = b.Set([]byte("key"), []byte("value")) // not written to disk yet.
-if err != nil {
-  // handle error
-}
-
-key, err := b.Get([]byte("key"))
-if err != nil {
-  // handle error
-}
-
-key, err = b.Delete([]byte("key"))
-if err != nil {
-  // handle error
-}
-
-exists, err := b.Exists([]byte("key"))
-if err != nil {
-  // handle error
-}
-
-b.Commit() // write all pending writes to disk
-b.Rollback() // discard all pending writes
-```
-
-#### Watch keys
-```go
-func watchKeyChange(ch chan nimbusdb.WatcherEvent) {
-  for event := range ch {
-    switch event.EventType {
-      case "CREATE":
-        // Handle create key event
-        break
-
-      case "UPDATE":
-        // Handle update key event
-        break
-
-      case "DELETE":
-        // Handle delete key event
-        break
-    }
-  }
-}
-
-func main() {
-  d, err := nimbusdb.Open(&nimbusdb.Options{Path: "/path/to/data/directory", ShouldWatch: true})
-  if err != nil {
-    // handle error
-  }
-  defer d.Close()
-  defer d.CloseWatch() // optional
-  
-  watchChannel, err := d.Watch()
-  if err != nil {
-    // handle error
-  }
-  
-  go watchEvents(watchChannel)
-
-  key, err := d.Set([]byte("key"), []byte("value")) // will trigger an CREATE event
-  if err != nil {
-    // handle error
-  }
-
-  key, err := d.Set([]byte("key"), []byte("value")) // will trigger an UPDATE event
-  if err != nil {
-    // handle error
-  }
-
-  key, err = d.Delete([]byte("key")) // will trigger an DELETE event
-  if err != nil {
-    // handle error
-  }
-}
-```
-
-[Progress Board](https://trello.com/b/2eDSLLb3/nimbusdb) | [Streams](https://youtube.com/playlist?list=PLJALjJgNSDVo5veOf2apgMIE1QgN7IEfk) | [godoc](https://pkg.go.dev/github.com/manosriram/nimbusdb)
-
-[![Go](https://github.com/manosriram/nimbusdb/actions/workflows/go.yml/badge.svg?branch=main)](https://github.com/manosriram/nimbusdb/actions/workflows/go.yml)
+[MIT](LICENSE)

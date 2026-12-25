@@ -1,10 +1,6 @@
-data
-test_data
-concurrent_test_data
+/data/
 .DS_Store
 .vscode
-nimbusdb_temp*
-benchmark/nimbusdb_temp*
-gcreport.txt
 *.dfile
 *.idfile
+/target/
