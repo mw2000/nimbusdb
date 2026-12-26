@@ -1,0 +1,36 @@
+# Its own workspace, so building the engine never compiles the other databases.
+[workspace]
+
+[package]
+name = "nimbusdb-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/mw2000/nimbusdb"
+rust-version = "1.90"
+publish = false
+
+[dependencies]
+nimbusdb = { path = "../core" }
+fastrand = "2"
+tempfile = "3"
+heed = "0.22"
+redb = "5.0.1"
+rocksdb = { version = "0.25.0", default-features = false, features = ["bindgen-runtime"] }
+
+# The engine as it was before the optimizations in BENCHMARKS.md.
+[dependencies.nimbusdb-before]
+package = "nimbusdb"
+git = "https://github.com/mw2000/nimbusdb"
+rev = "049e49841c1b42eb51782c084561d7d29b70cdaf"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+print_stdout = "warn"
+allow_attributes_without_reason = "warn"
+missing_panics_doc = "allow"

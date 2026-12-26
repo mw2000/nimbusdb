@@ -3,4 +3,4 @@
 .vscode
 *.dfile
 *.idfile
-/target/
+target/

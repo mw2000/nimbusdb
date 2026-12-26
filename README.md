@@ -47,6 +47,17 @@ cargo run --release --bin e2e
 cargo run --release --bin fuzz -- 314159 20000
 ```
 
+#### Benchmarks
+
+[BENCHMARKS.md](BENCHMARKS.md) compares NimbusDB with RocksDB, LMDB and redb, and explains the design choices behind the numbers. Repeat a quick or a full run with:
+
+```bash
+cargo bench -p nimbusdb
+cd crates/bench && cargo run --release
+```
+
+The second one builds RocksDB, so it needs a C++ compiler and libclang.
+
 #### License
 
 [MIT](LICENSE)
