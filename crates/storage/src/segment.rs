@@ -4,11 +4,12 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 
 use crate::frame::CORRUPT;
 
@@ -116,19 +117,26 @@ impl Entry {
     }
 }
 
-/// One open segment. Sealed segments are read through a memory mapping; the
-/// active log is still growing, so it is read with positioned reads.
+/// One open segment. Sealed segments are read through a memory mapping. The
+/// active log is mapped one full step at a time while it grows, and its end is
+/// read with positioned reads.
 pub struct Segment {
     id: SegmentId,
     file: File,
     map: OnceLock<Mmap>,
+    steps: [OnceLock<Mmap>; Segment::STEPS],
 }
 
 impl Segment {
+    /// How much of a growing log to map at once.
+    const STEP: usize = 4 << 20;
+    /// How many steps to map. A longer log is read normally past them.
+    const STEPS: usize = 16;
+
     /// Wrap an open file. It stays unmapped until [`Segment::seal`].
     #[must_use]
     pub fn new(id: SegmentId, file: File) -> Self {
-        Self { id, file, map: OnceLock::new() }
+        Self { id, file, map: OnceLock::new(), steps: Default::default() }
     }
 
     /// The segment's identity.
@@ -143,21 +151,42 @@ impl Segment {
         &self.file
     }
 
-    /// Map a file read-only.
+    /// Map the bytes of a file in `range` read-only.
     /// # Errors
     /// Returns mapping failures.
     /// # Safety contract
-    /// `Mmap::map` is unsafe because a concurrent truncate makes a mapping
-    /// unsound: reading past the new end is a `SIGBUS`. `NimbusDB` holds the
-    /// directory under an exclusive process lock and truncates only a torn
-    /// active log during recovery, after dropping the mapping it was scanned
-    /// through. Compaction unlinks files without truncating them, and an
-    /// unlinked file stays readable until its last mapping is dropped.
+    /// Mapping is unsafe because a concurrent truncate makes a mapping
+    /// unsound: reading past the new end is a `SIGBUS`. The range must lie
+    /// within the file and hold only bytes that are never written again.
+    /// `NimbusDB` holds the directory under an exclusive process lock and
+    /// truncates only a torn active log during recovery, after dropping the
+    /// mapping it was scanned through and before any other. Compaction unlinks
+    /// files without truncating them, and an unlinked file stays readable
+    /// until its last mapping is dropped.
     #[allow(unsafe_code, reason = "invariant documented above; mapped files are never truncated")]
-    pub fn map(file: &File) -> io::Result<Mmap> {
+    pub fn map(file: &File, range: Range<usize>) -> io::Result<Mmap> {
         // SAFETY: the mapping is read-only and the file is never truncated
         // while mapped; see the safety contract above.
-        unsafe { Mmap::map(file) }
+        unsafe { MmapOptions::new().offset(range.start as u64).len(range.len()).map(file) }
+    }
+
+    /// Map all of a file that is not being written.
+    /// # Errors
+    /// Returns mapping failures.
+    pub fn whole(file: &File) -> io::Result<Mmap> {
+        let len = usize::try_from(file.metadata()?.len()).map_err(|_| CORRUPT)?;
+        Self::map(file, 0..len)
+    }
+
+    /// Map the steps completed when the log grew from `start` to `end` bytes.
+    /// Without a mapping, reads only get slower.
+    pub fn grow(&self, start: u64, end: u64) {
+        let step = |at: u64| usize::try_from(at).map_or(Self::STEPS, |at| at / Self::STEP);
+        for step in step(start)..step(end).min(Self::STEPS) {
+            if let Ok(map) = Self::map(&self.file, step * Self::STEP..(step + 1) * Self::STEP) {
+                let _ = self.steps[step].set(map);
+            }
+        }
     }
 
     /// Map a segment that will never change again.
@@ -166,7 +195,7 @@ impl Segment {
     pub fn seal(&self) -> io::Result<()> {
         if self.map.get().is_none() {
             // Sealing is serialized, so losing this race is impossible and harmless.
-            let _ = self.map.set(Self::map(&self.file)?);
+            let _ = self.map.set(Self::whole(&self.file)?);
         }
         Ok(())
     }
@@ -190,9 +219,14 @@ impl Segment {
     /// Returns positioned read errors, or corruption past the end of a mapping.
     pub fn read(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> io::Result<()> {
         out.clear();
+        let start = usize::try_from(offset).map_err(|_| CORRUPT)?;
         if let Some(map) = self.map.get() {
-            let start = usize::try_from(offset).map_err(|_| CORRUPT)?;
             let bytes = map.get(start..).and_then(|rest| rest.get(..len)).ok_or(CORRUPT)?;
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        let step = self.steps.get(start / Self::STEP).and_then(OnceLock::get);
+        if let Some(bytes) = step.and_then(|map| map[start % Self::STEP..].get(..len)) {
             out.extend_from_slice(bytes);
             return Ok(());
         }

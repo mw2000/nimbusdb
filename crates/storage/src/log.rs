@@ -200,7 +200,7 @@ impl Log {
         expected: Option<u64>,
         now: u64,
     ) -> io::Result<()> {
-        let map = Segment::map(segment.file())?;
+        let map = Segment::whole(segment.file())?;
         let _span = debug_span!("storage.recover", bytes = map.len()).entered();
         let mut records = Records::new(&map);
         while let Some((change, offset)) = records.advance()? {
@@ -222,6 +222,7 @@ impl Log {
             segment.file().set_len(end)?;
             segment.file().sync_data()?;
         }
+        segment.grow(0, end);
         Ok(())
     }
 
@@ -482,6 +483,7 @@ impl Log {
                 file.sync_data()?;
             }
             let end = writer.end + len as u64;
+            writer.active.as_ref().expect("active log").grow(writer.end, end);
             while writer.end < end {
                 let (frame, after) = Frame::next(rest);
                 self.frame_bytes

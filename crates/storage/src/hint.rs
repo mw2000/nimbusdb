@@ -117,7 +117,7 @@ impl Hint {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             file => file?,
         };
-        let map = Segment::map(&file)?;
+        let map = Segment::whole(&file)?;
         let split = map.len().checked_sub(Frame::HEADER + END).ok_or(CORRUPT)?;
         let (mut blocks, trailer) = map.split_at(split);
         let trailer = Frame::split(MAGIC, trailer)?.ok_or(CORRUPT)?;
