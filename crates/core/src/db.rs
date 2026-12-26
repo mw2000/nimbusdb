@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nimbusdb_storage::{Body, Change, Log, Merge, Sealer};
+use nimbusdb_storage::{Body, Change, Log, Merge, Pick, Sealer};
 use tracing::field::Empty;
 use tracing::{debug_span, info_span};
 
@@ -304,8 +304,9 @@ impl Db {
         self.observe.seal.measure(span, || Sealer::step(&self.log))
     }
 
-    /// Replace obsolete records with a sealed checkpoint while reads and
-    /// writes continue. Everything committed before the call becomes durable.
+    /// Remove everything that is deleted, expired or replaced from disk while
+    /// reads and writes continue. Files without any of it are left alone.
+    /// Everything committed before the call becomes durable.
     /// # Errors
     /// See [`Self::compact_with`].
     pub fn compact(&self) -> io::Result<()> {
@@ -317,12 +318,49 @@ impl Db {
     /// database but must not compact it, which would deadlock.
     /// # Errors
     /// Returns checksum or filesystem errors, or the error from `pause`. The
-    /// data is intact either way, and compacting again retries any cleanup.
+    /// data is intact either way.
     pub fn compact_with(&self, pause: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-        let span = info_span!("db.compact", otel.status_code = Empty);
+        self.merge(None, pause)
+    }
+
+    /// Rewrite only the full log files, and files compacted before, in which
+    /// at least `percent` of the bytes are dead. Called often, this writes far
+    /// less than [`Self::compact`] for the same disk use: 50 is a good start.
+    /// Deleted and replaced values can stay on disk until [`Self::compact`].
+    /// # Errors
+    /// Rejects more than 100 percent. See [`Self::compact_with`].
+    pub fn compact_above(&self, percent: u8) -> io::Result<()> {
+        self.compact_above_with(percent, || Ok(()))
+    }
+
+    /// [`Self::compact_above`] with the `pause` of [`Self::compact_with`].
+    /// # Errors
+    /// Rejects more than 100 percent. See [`Self::compact_with`].
+    pub fn compact_above_with(
+        &self,
+        percent: u8,
+        pause: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if percent > 100 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.merge(Some(percent), pause)
+    }
+
+    /// Compact the files that `percent` picks. See [`Pick`].
+    /// # Errors
+    /// See [`Self::compact_with`].
+    pub fn merge(
+        &self,
+        percent: Option<u8>,
+        pause: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let span = info_span!("db.compact", percent, otel.status_code = Empty);
         self.observe.compact.measure(span, || {
             let _merging = self.merging.lock().expect("compaction panicked");
-            Merge::run(&self.log, self.now(), self.options.compact_records, pause)
+            let size = if percent.is_none() { Merge::FULL } else { 1 };
+            let pick = Pick { percent, limit: self.options.segment_bytes.saturating_mul(size) };
+            Merge::run(&self.log, self.now(), pick, self.options.compact_records, pause)
         })
     }
 

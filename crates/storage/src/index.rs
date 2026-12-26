@@ -649,20 +649,29 @@ impl Index {
     }
 
     /// Drain `staged` records of the segment at `slot`, keeping those the
-    /// index still points at in `live`.
+    /// index still points at in `kept` with their location. With `hide`, also
+    /// keep a tombstone for each key the index does not know: its record may
+    /// be the one that hides an older value, as a tombstone or because it
+    /// expired. A key the index does know has a newer record that hides it.
     pub fn select<'a>(
         &self,
         slot: u32,
+        hide: bool,
         staged: &mut Vec<(Change<'a>, u64)>,
-        live: &mut Vec<(Change<'a>, Location)>,
+        kept: &mut Vec<(Change<'a>, Option<Location>)>,
     ) {
         let staged = self.group(staged.drain(..), |(change, _)| change.key);
         for run in staged.chunk_by(|a, b| a.0 == b.0) {
             let shard = self.read(run[0].0);
             for &(_, hash, (change, offset)) in run {
-                let location = shard.peek(hash, change.key);
-                if let Some(location) = location.filter(|at| at.matches(change, slot, offset)) {
-                    live.push((change, location));
+                match shard.peek(hash, change.key) {
+                    Some(location) if location.matches(change, slot, offset) => {
+                        kept.push((change, Some(location)));
+                    }
+                    None if hide => {
+                        kept.push((Change { key: change.key, value: None, expiry: 0 }, None));
+                    }
+                    _ => (),
                 }
             }
         }
@@ -832,38 +841,19 @@ impl Index {
         })
     }
 
-    /// Append a segment, or `None` to reserve a slot, and return its slot.
+    /// Append a segment and return its slot.
     #[must_use]
-    pub fn push(&self, segment: Option<&Arc<Segment>>) -> u32 {
+    pub fn push(&self, segment: &Arc<Segment>) -> u32 {
         let mut shards = self.write_all();
         let slot = shards[0].segments.next();
         for shard in &mut shards {
-            shard.segments.push(segment.cloned());
+            shard.segments.push(segment.clone());
         }
         slot
     }
 
-    /// Open a published checkpoint to readers at its reserved `slot`.
-    pub fn install(&self, slot: u32, segment: &Arc<Segment>) {
-        for mut shard in self.write_all() {
-            shard.segments.install(slot, segment.clone());
-        }
-    }
-
-    /// Close every segment before `slot`, which nothing may point at. Returns
-    /// the last references, because unmapping is slow.
-    #[must_use]
-    pub fn release(&self, slot: u32) -> Vec<Handle> {
-        let mut shards = self.write_all();
-        let release = |shard: &mut RwLockWriteGuard<'_, Shard>| {
-            let first = shard.segments.first();
-            shard.release(first..slot)
-        };
-        shards.iter_mut().flat_map(release).collect()
-    }
-
-    /// Close the segments at `slots`, which nothing may point at. See
-    /// [`Index::release`].
+    /// Close the segments at `slots`, which nothing may point at. Returns the
+    /// last references, because unmapping is slow.
     #[must_use]
     pub fn free(&self, slots: &[u32]) -> Vec<Handle> {
         let mut shards = self.write_all();

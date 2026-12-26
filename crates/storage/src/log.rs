@@ -25,7 +25,6 @@ use tracing::{debug_span, info, info_span, trace_span, warn};
 use crate::frame::{Body, CORRUPT, Change, Frame, Records};
 use crate::hint::Hint;
 use crate::index::{Index, Location, Part};
-use crate::merge::Merge;
 use crate::sealer::{Pending, Sealer};
 use crate::segment::{Directory, Entry, Kind, Segment, SegmentId};
 
@@ -132,7 +131,7 @@ impl Log {
         let dir = Directory::open(path)?;
         let list = Entry::scan(&dir.path)?;
         span.record("files", list.len());
-        let list = Entry::current(list)?;
+        let (list, old) = Entry::current(list)?;
         let (mut writer, mut sealed) = (Writer::default(), Vec::new());
         let mut log = Self {
             dir,
@@ -164,7 +163,7 @@ impl Log {
             let path = log.dir.path.join(id.filename());
             let file = File::options().read(true).append(writable).open(path)?;
             let segment = Arc::new(Segment::new(id, file));
-            writer.slot = log.index.push(Some(&segment));
+            writer.slot = log.index.push(&segment);
             if writable {
                 log.replay(&std::mem::take(&mut sealed), now)?;
                 log.recover(&mut writer, &segment, next.flatten(), now)?;
@@ -194,6 +193,12 @@ impl Log {
         info!(keys = log.index.len(), "Recovered database");
         if writer.active.as_ref().is_none_or(|segment| segment.id().kind != Kind::Log) {
             log.create(&mut writer, None)?;
+        }
+        // The segments that replace these were read, so they can go once the
+        // directory is sure to keep their names.
+        if !old.is_empty() {
+            log.dir.lock.sync_all()?;
+            old.iter().try_for_each(|old| old.remove(&log.dir.path))?;
         }
         log.writer = Mutex::new(writer);
         Ok(log)
@@ -278,12 +283,16 @@ impl Log {
         let span =
             debug_span!("storage.replay", kind = ?segment.id().kind, bytes = len, hint = Empty)
                 .entered();
+        let mut tombstones = 0;
         let hint = Hint::load(
             &self.dir.path.join(segment.id().hint()),
             slot,
             len,
             |count| self.index.reserve(part, count),
-            |key, location| self.index.load(part, key, location, now),
+            |key, location| {
+                tombstones += u64::from(location.is_none());
+                self.index.load(part, key, location, now);
+            },
         );
         let result = match &hint {
             Ok(true) => "used",
@@ -298,35 +307,37 @@ impl Log {
             }
         }
         if result == "used" {
+            segment.entomb(tombstones);
             return Ok(());
         }
+        tombstones = 0;
         let mut records = Records::new(frames);
         while let Some((change, offset)) = records.advance()? {
+            tombstones += u64::from(change.value.is_none());
             self.index.load(part, change.key, Location::of(change, slot, offset), now);
         }
+        segment.entomb(tombstones);
         if records.end() == frames.len() { Ok(()) } else { Err(CORRUPT.into()) }
     }
 
     /// Switch to the next numbered log. The old one is made durable now when
-    /// the log is `durable`, and otherwise queued for a [`Sealer`]. `reserve`
-    /// leaves a slot for a checkpoint between the two, and returns it.
+    /// the log is `durable`, and otherwise queued for a [`Sealer`].
     /// # Errors
     /// Returns sync, creation and directory errors.
-    pub fn rotate(&self, writer: &mut Writer, reserve: bool) -> io::Result<Option<u32>> {
+    pub fn rotate(&self, writer: &mut Writer) -> io::Result<()> {
         while self.pending().len() >= Sealer::BACKLOG {
             Sealer::step(self)?;
         }
         let segment = writer.active.clone().expect("active log");
         let pending = Pending { segment, hint: std::mem::take(&mut writer.hint), len: writer.end };
-        let slot = reserve.then(|| self.index.push(None));
         self.create(writer, Some(pending.len))?;
         if self.durable {
-            return pending.seal(&self.dir.path).map(|()| slot);
+            return pending.seal(&self.dir.path);
         }
         let mut queue = self.pending();
         queue.push_back(pending);
         gauge!(UNSEALED).set(f64::from(u32::try_from(queue.len()).expect("bounded")));
-        Ok(slot)
+        Ok(())
     }
 
     /// Create the next numbered log and make it active. `after` is the length
@@ -345,7 +356,7 @@ impl Log {
             self.dir.lock.sync_all()?;
         }
         let segment = Arc::new(Segment::new(id, file));
-        writer.slot = self.index.push(Some(&segment));
+        writer.slot = self.index.push(&segment);
         writer.active = Some(segment);
         writer.last = id.number;
         writer.end = 0;
@@ -353,19 +364,17 @@ impl Log {
         Ok(())
     }
 
-    /// Rotate so that everything written so far becomes the input of a
-    /// [`Merge`], reserving a slot for its checkpoint in front of the new log.
+    /// The number of the newest log that will not be written again. With
+    /// `rotate`, that includes everything written so far.
     /// # Errors
     /// Returns rotation errors, after which the database must be reopened.
-    pub fn split(&self) -> io::Result<Merge> {
+    pub fn split(&self, rotate: bool) -> io::Result<u64> {
         let mut writer = self.writer();
         self.ready()?;
-        let mut sources = self.index.read(0).segments.segments();
-        // Slots are not in log order once any were freed out of order.
-        sources.sort_unstable_by_key(|(_, segment)| segment.id());
-        let id = SegmentId::base(writer.last);
-        let slot = self.rotate(&mut writer, true).inspect_err(|_| self.fail())?;
-        Ok(Merge::new(self.dir.path.clone(), id, slot.expect("reserved"), sources))
+        if rotate && writer.end > 0 {
+            self.rotate(&mut writer).inspect_err(|_| self.fail())?;
+        }
+        Ok(writer.last - 1)
     }
 
     /// The key directory.
@@ -512,7 +521,7 @@ impl Log {
                 len += frame;
             }
             if len == 0 {
-                self.rotate(writer, false)?;
+                self.rotate(writer)?;
                 span.record("rotated", true);
                 rotated = true;
                 continue;

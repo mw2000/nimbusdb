@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 
 use fastrand::Rng;
-use nimbusdb_storage::{Change, Dead, Kind, Log, Merge, RECORD, Records, Sealer, Segment};
+use nimbusdb_storage::{Change, Dead, Kind, Log, Merge, Pick, RECORD, Records, Sealer, Segment};
 
 /// Commit `changes` as one frame, rotating at `limit` bytes.
 fn commit(log: &Log, changes: &[Change<'_>], now: u64, limit: u64) -> io::Result<()> {
@@ -84,8 +84,12 @@ fn counts_match_files_through_writes_compactions_and_reopens() -> io::Result<()>
                 // before the index moves.
                 2 => {
                     let chunk = rng.usize(1..6);
-                    Merge::run(&log, now.get(), chunk, || {
-                        for _ in 0..rng.usize(..3) {
+                    // Unbounded writes could add more logs than this removes.
+                    let mut left = 64usize;
+                    let percent = rng.bool().then(|| rng.u8(0..=100));
+                    Merge::run(&log, now.get(), Pick { percent, limit }, chunk, || {
+                        for _ in 0..rng.usize(..3).min(left) {
+                            left -= 1;
                             let change = change(&mut rng, &keys, &values, now.get());
                             commit(&log, &[change], now.get(), limit)?;
                         }
@@ -147,6 +151,6 @@ fn partly_applied_hint_never_lowers_counts() -> io::Result<()> {
             assert!(dead.records > truth.records, "the hint was not partly applied");
         }
     }
-    Merge::run(&log, 1, 64, || Ok(()))?;
+    Merge::run(&log, 1, Pick { percent: None, limit: 64 << 20 }, 64, || Ok(()))?;
     check(&log, "after compacting")
 }

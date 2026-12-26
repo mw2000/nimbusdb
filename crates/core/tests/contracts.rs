@@ -111,7 +111,7 @@ fn failed_checkpoint_publication_keeps_old_offsets() -> io::Result<()> {
     db.set(b"k", &[1; 128])?;
     db.set(b"k", &[2; 33])?;
     // A directory at the target forces rename to fail after writing the checkpoint.
-    let obstacle = dir.path().join("00000000000000000001.base");
+    let obstacle = dir.path().join("00000000000000000001.00000000000000000001.part");
     fs::create_dir(&obstacle)?;
     assert!(db.compact().is_err());
     fs::remove_dir(obstacle)?;
@@ -164,7 +164,8 @@ fn hints_are_optional_and_never_trusted_blindly() -> io::Result<()> {
     let db = open()?;
     assert_eq!(db.scan(b"")?, expected);
     db.compact()?;
-    assert_eq!(hints()?.len(), 1, "only the checkpoint keeps a hint");
+    let part = |path: &std::path::PathBuf| path.to_string_lossy().ends_with(".part.hint");
+    assert!(!hints()?.is_empty() && hints()?.iter().all(part), "only parts keep hints");
     drop(db);
     Ok(())
 }
@@ -231,5 +232,57 @@ fn foreign_files_are_untouched() -> io::Result<()> {
     assert!(matches!(Db::open(dir.path()), Err(e) if e.kind() == ErrorKind::InvalidData));
     assert_eq!(fs::read(&path)?, b"go data");
     assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn partial_compaction_never_brings_old_values_back() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let time = Arc::new(AtomicU64::new(1));
+    let clock = time.clone();
+    let options = Options {
+        clock: Arc::new(move || clock.load(Ordering::Relaxed)),
+        segment_bytes: 1000,
+        ..Options::default()
+    };
+    let open = || options.clone().open(dir.path());
+    let db = open()?;
+    // The first log holds old values, but too few dead bytes to be picked.
+    for key in [&b"deleted"[..], b"expired", b"instant"] {
+        db.set(key, b"before")?;
+    }
+    db.set(b"cold", &[1; 800])?;
+    // The second hides them, and is mostly dead once `hot` changes again.
+    db.delete(b"deleted")?;
+    db.set_with_ttl(b"expired", b"after", Duration::from_nanos(5))?;
+    db.set_with_ttl(b"instant", b"after", Duration::ZERO)?;
+    db.set(b"hot", &[2; 800])?;
+    db.set(b"hot", &[3; 800])?;
+    db.set(b"last", &[4; 800])?;
+    time.store(10, Ordering::Relaxed);
+    let parts = || -> io::Result<usize> {
+        let names = fs::read_dir(dir.path())?.map(|entry| Ok(entry?.path()));
+        let names = names.collect::<io::Result<Vec<_>>>()?;
+        Ok(names.iter().filter(|path| path.extension().is_some_and(|ext| ext == "part")).count())
+    };
+    db.compact_above(50)?;
+    assert_eq!(parts()?, 1, "only the second log is rewritten");
+    drop(db);
+    let live = [&b"cold"[..], b"hot", b"last"];
+    let db = open()?;
+    assert_eq!(db.keys(b"")?, live);
+    db.compact()?;
+    drop(db);
+    // Nothing deleted or replaced is left anywhere.
+    for entry in fs::read_dir(dir.path())? {
+        let path = entry?.path();
+        let bytes = fs::read(&path)?;
+        for gone in [&b"before"[..], b"after", b"deleted", b"expired", b"instant", &[2; 800]] {
+            let found = bytes.windows(gone.len()).any(|window| window == gone);
+            assert!(!found, "{} in {}", gone.escape_ascii(), path.display());
+        }
+    }
+    assert_eq!(open()?.keys(b"")?, live);
+    assert!(matches!(open()?.compact_above(101), Err(e) if e.kind() == ErrorKind::InvalidInput));
     Ok(())
 }

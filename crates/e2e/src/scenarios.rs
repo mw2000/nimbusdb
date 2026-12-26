@@ -169,9 +169,9 @@ impl Scenarios {
         assert_eq!(db.scan(b"")?, [(b"live".to_vec(), vec![1; 17])]);
         db.set(b"other", b"new")?;
         drop(db);
-        let base = path.join("00000000000000000001.base");
-        let len = base.metadata()?.len();
-        fs::File::options().write(true).open(base)?.set_len(len - 1)?;
+        let part = path.join("00000000000000000001.00000000000000000001.part");
+        let len = part.metadata()?.len();
+        fs::File::options().write(true).open(part)?.set_len(len - 1)?;
         assert!(matches!(Db::open(path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
         Ok(())
     }
@@ -185,8 +185,11 @@ impl Scenarios {
             .open(path)?;
         thread::scope(|scope| {
             scope.spawn(|| {
-                loop {
-                    db.compact().expect("compact");
+                for percent in [0, 30, 60, 100].into_iter().cycle() {
+                    db.compact_above(percent).expect("compact some");
+                    if percent == 100 {
+                        db.compact().expect("compact");
+                    }
                 }
             });
             for round in 0u32.. {
@@ -265,6 +268,7 @@ impl Scenarios {
             }
             scope.spawn(|| {
                 while writing.load(Ordering::Acquire) > 0 {
+                    db.compact_above(50).expect("compact some");
                     db.compact().expect("compact");
                 }
             });

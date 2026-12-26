@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use ahash::RandomState;
 use nimbusdb_storage::{
-    Change, Frame, Hint, Kind, Location, Log, Merge, Records, Segment, SegmentId, Shard, Storage,
-    Table,
+    Change, Frame, Hint, Kind, Location, Log, Merge, Pick, Records, Segment, SegmentId, Shard,
+    Storage, Table,
 };
 
 const NOW: u64 = 1;
@@ -58,6 +58,15 @@ fn recover(dir: &Path) -> io::Result<Vec<(Vec<u8>, u8)>> {
     rows(&Log::open(dir, NOW, false)?)
 }
 
+/// Recover a copy, because opening deletes superseded segments.
+fn recover_copy(dir: &Path) -> io::Result<Vec<(Vec<u8>, u8)>> {
+    let copy = tempfile::tempdir()?;
+    for name in names(dir)? {
+        fs::copy(dir.join(&name), copy.path().join(&name))?;
+    }
+    recover(copy.path())
+}
+
 fn expect(pairs: &[(&[u8], u8)]) -> Vec<(Vec<u8>, u8)> {
     pairs.iter().map(|&(key, byte)| (key.to_vec(), byte)).collect()
 }
@@ -90,21 +99,21 @@ fn part_takes_the_place_of_the_logs_it_replaces() -> io::Result<()> {
     let expected = expect(&[(b"a", 2), (b"b", 4), (b"c", 5)]);
     assert_eq!(recover(path)?, expected);
 
-    SegmentId::part(2, 3).supersede(path)?;
     let part = SegmentId::part(2, 3);
     let (one, four, five) = (SegmentId::log(1), SegmentId::log(4), SegmentId::log(5));
     let kept = [one.filename(), five.filename(), four.filename(), part.filename(), part.hint()];
     let mut kept = kept.to_vec();
     kept.sort_unstable();
-    assert_eq!(names(path)?, kept, "only the replaced logs and their hints go");
+    assert_eq!(names(path)?, kept, "opening deletes the replaced logs and their hints");
     assert_eq!(recover(path)?, expected);
 
     let log = Log::open(path, NOW, false)?;
-    Merge::run(&log, NOW, 2, || Ok(()))?;
+    Merge::run(&log, NOW, Pick { percent: None, limit: 1 << 20 }, 2, || Ok(()))?;
     assert_eq!(rows(&log)?, expected);
     drop(log);
+    let part = SegmentId::part(1, 5);
     let names = names(path)?;
-    assert!(names.iter().all(|name| !name.contains("part")), "{names:?}");
+    assert_eq!(names, [part.filename(), part.hint(), SegmentId::log(6).filename()]);
     assert_eq!(recover(path)?, expected);
     Ok(())
 }
@@ -121,22 +130,22 @@ fn outer_segments_replace_inner_ones() -> io::Result<()> {
     write(path, SegmentId::part(4, 4), &[(b"a", Some(8))])?;
     write(path, SegmentId::part(2, 4), &[(b"b", Some(4))])?;
     write(path, SegmentId::log(5), &[(b"c", Some(5))])?;
-    assert_eq!(recover(path)?, expect(&[(b"a", 1), (b"b", 4), (b"c", 5)]));
+    assert_eq!(recover_copy(path)?, expect(&[(b"a", 1), (b"b", 4), (b"c", 5)]));
 
     // A checkpoint hides parts at or below its number, even one covering the
     // same logs, until it is deleted.
     write(path, SegmentId::base(4), &[(b"a", Some(7))])?;
     write(path, SegmentId::part(1, 4), &[(b"a", Some(6))])?;
-    assert_eq!(recover(path)?, expect(&[(b"a", 7), (b"c", 5)]));
+    assert_eq!(recover_copy(path)?, expect(&[(b"a", 7), (b"c", 5)]));
     fs::remove_file(path.join(SegmentId::base(4).filename()))?;
-    assert_eq!(recover(path)?, expect(&[(b"a", 6), (b"c", 5)]));
+    assert_eq!(recover_copy(path)?, expect(&[(b"a", 6), (b"c", 5)]));
     fs::remove_file(path.join(SegmentId::part(1, 4).filename()))?;
-    assert_eq!(recover(path)?, expect(&[(b"a", 1), (b"b", 4), (b"c", 5)]));
+    assert_eq!(recover_copy(path)?, expect(&[(b"a", 1), (b"b", 4), (b"c", 5)]));
 
     // A part that starts at one covers a checkpoint below it.
     write(path, SegmentId::base(4), &[(b"a", Some(7))])?;
     write(path, SegmentId::part(1, 5), &[(b"d", Some(5))])?;
-    assert_eq!(recover(path)?, expect(&[(b"d", 5)]));
+    assert_eq!(recover_copy(path)?, expect(&[(b"d", 5)]));
     Ok(())
 }
 
@@ -251,22 +260,15 @@ fn slots_free_in_any_order() -> io::Result<()> {
     for number in 1..=4 {
         write(dir.path(), SegmentId::log(number), &[])?;
         let file = File::open(dir.path().join(SegmentId::log(number).filename()))?;
-        table.push(Some(Arc::new(Segment::new(SegmentId::log(number), file))));
+        table.push(Arc::new(Segment::new(SegmentId::log(number), file)));
     }
-    table.push(None);
     let open = |table: &Table| table.segments().iter().map(|(slot, _)| *slot).collect::<Vec<_>>();
     assert_eq!(table.free([2, 0, 9]).len(), 2);
     assert_eq!(open(&table), [1, 3]);
     assert!(table.get(0).is_none() && table.get(1).is_some() && table.get(2).is_none());
     assert_eq!(table.free([1, 3]).len(), 2);
     assert!(table.segments().is_empty());
-    assert_eq!(table.next(), 5, "slots are never handed out twice");
-    // The reserved slot survives its freed neighbors.
-    let file = File::open(dir.path().join(SegmentId::log(1).filename()))?;
-    table.install(4, Arc::new(Segment::new(SegmentId::log(1), file)));
-    assert_eq!(open(&table), [4]);
-    assert_eq!(table.free(0..5).len(), 1);
-    assert_eq!(table.next(), 5);
+    assert_eq!(table.next(), 4, "slots are never handed out twice");
     Ok(())
 }
 
@@ -286,4 +288,23 @@ fn relocation_skips_keys_outside_the_sources() {
     }
     let slot = |key: &[u8]| shard.peek(keyed.hash_one(key), key).map(|l| l.slot());
     assert_eq!([slot(b"a"), slot(b"b"), slot(b"c")], [Some(6), Some(5), Some(1)]);
+}
+
+#[test]
+fn rewritten_checkpoint_is_not_hidden_by_the_old_one() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    write(path, SegmentId::base(3), &[(b"a", Some(1)), (b"b", Some(1))])?;
+    write(path, SegmentId::log(4), &[(b"a", None)])?;
+    write(path, SegmentId::log(5), &[(b"c", Some(5))])?;
+    let log = Log::open(path, NOW, false)?;
+    // Rewrites the checkpoint alone, then drops the tombstone with log 4.
+    for percent in [Some(40), None] {
+        Merge::run(&log, NOW, Pick { percent, limit: 8 }, 2, || Ok(()))?;
+        assert!(!path.join(SegmentId::base(3).filename()).exists());
+        assert!(path.join(SegmentId::part(1, 3).filename()).exists());
+    }
+    drop(log);
+    assert_eq!(recover(path)?, expect(&[(b"b", 1), (b"c", 5)]));
+    Ok(())
 }

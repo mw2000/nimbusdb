@@ -232,7 +232,9 @@ impl Simulation {
         // could leave more segments behind than the compaction removed.
         let mut writes_left: usize = 64;
         let mut pauses_left = if self.rng.bool() { self.rng.usize(0..40) } else { usize::MAX };
-        let result = db.compact_with(|| {
+        // Often only some files, so that dead values survive in the others.
+        let percent = (self.rng.u8(0..4) > 0).then(|| self.rng.u8(0..=100));
+        let result = db.merge(percent, || {
             for _ in 0..self.rng.usize(0..3).min(writes_left) {
                 self.write(db)?;
                 writes_left -= 1;
@@ -290,9 +292,10 @@ impl Simulation {
         drop(db);
         let logs = self.files("log", "tail")?;
         let mut cut = false;
+        // Durable logs form a prefix, and only durable ones become a part.
+        let sealed = self.files("log", "part")?.into_keys().last().unwrap_or(0);
         for (number, path) in &logs {
-            let next = logs.get(&(number + 1));
-            if next.is_some_and(|next| next.extension().is_some_and(|ext| ext == "log")) {
+            if *number < sealed {
                 continue;
             }
             let len = path.metadata()?.len();

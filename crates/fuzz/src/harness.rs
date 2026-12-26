@@ -24,7 +24,7 @@ pub fn fuzz_hints(seed: u64, cases: usize) -> io::Result<()> {
     db.compact()?;
     let expected = db.scan(b"")?;
     drop(db);
-    let path = dir.path().join("00000000000000000001.base.hint");
+    let path = dir.path().join("00000000000000000001.00000000000000000001.part.hint");
     let hint = fs::read(&path)?;
     let check = |bytes: &[u8], what: &str| -> io::Result<()> {
         fs::remove_file(&path)?;

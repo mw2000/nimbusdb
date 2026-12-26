@@ -10,6 +10,7 @@ use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
@@ -87,12 +88,15 @@ impl SegmentId {
         inside && (!same || self.kind > other.kind)
     }
 
-    /// Delete every segment that `self` supersedes, with its hint.
+    /// Delete every other segment inside the range of `self`, with its hint.
+    /// That includes a checkpoint of the same logs, which hides a part until
+    /// it is gone.
     /// # Errors
-    /// Returns filesystem errors. Leftovers are harmless and retried by the
-    /// next compaction.
+    /// Returns filesystem errors. Leftovers are harmless, and removed when the
+    /// directory is opened again.
     pub fn supersede(self, dir: &Path) -> io::Result<()> {
-        for old in Entry::scan(dir)?.into_iter().filter(|old| self.supersedes(old.id)) {
+        let inside = |id: Self| self.first <= id.first && id.number <= self.number;
+        for old in Entry::scan(dir)?.into_iter().filter(|old| old.id != self && inside(old.id)) {
             old.remove(dir)?;
         }
         File::open(dir)?.sync_all()
@@ -101,17 +105,16 @@ impl SegmentId {
     /// Give the finished file at `staged` this segment's name. A hint is only
     /// checked against itself and the segment length, so one left by an
     /// earlier file of this name could describe the wrong records: it is
-    /// deleted, durably, before the file takes the name.
+    /// deleted, durably, before the file takes the name. The new name is only
+    /// durable once the caller has synced the directory.
     /// # Errors
-    /// Returns filesystem errors. The old file, if any, keeps the name until
-    /// the rename succeeds.
+    /// Returns filesystem errors, after which the file does not have the name.
     pub fn publish(self, dir: &Path, staged: &Path) -> io::Result<()> {
         match fs::remove_file(dir.join(self.hint())) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => File::open(dir)?.sync_all()?,
         }
-        fs::rename(staged, dir.join(self.filename()))?;
-        File::open(dir)?.sync_all()
+        fs::rename(staged, dir.join(self.filename()))
     }
 }
 
@@ -204,29 +207,30 @@ impl Entry {
         Ok(list)
     }
 
-    /// The segments of `list` that no other one supersedes, in log order.
-    /// Interrupted cleanup can leave superseded ones behind.
+    /// Split `list` into the segments that no other one supersedes, in log
+    /// order, and the ones that interrupted cleanup left behind.
     /// # Errors
     /// Rejects two segments that overlap without one containing the other,
     /// and two entries for the same segment.
-    pub fn current(mut list: Vec<Self>) -> io::Result<Vec<Self>> {
+    pub fn current(mut list: Vec<Self>) -> io::Result<(Vec<Self>, Vec<Self>)> {
         // Outer segments come before the ones they contain, so each segment
         // is checked against the innermost open one that reaches it.
         list.sort_unstable_by_key(|e| (e.id.first, Reverse(e.id.number), Reverse(e.id.kind)));
-        let (mut open, mut current) = (Vec::<SegmentId>::new(), Vec::new());
+        let mut open = Vec::<SegmentId>::new();
+        let (mut current, mut old) = (Vec::new(), Vec::new());
         for entry in list {
             while open.last().is_some_and(|outer| outer.number < entry.id.first) {
                 open.pop();
             }
             match open.last() {
-                Some(&outer) if outer.supersedes(entry.id) => (),
+                Some(&outer) if outer.supersedes(entry.id) => old.push(entry),
                 Some(_) => return Err(CORRUPT.into()),
                 None => current.push(entry),
             }
             open.push(entry.id);
         }
         current.sort_unstable();
-        Ok(current)
+        Ok((current, old))
     }
 }
 
@@ -237,6 +241,7 @@ pub struct Segment {
     id: SegmentId,
     file: File,
     map: OnceLock<Mmap>,
+    tombstones: AtomicU64,
     steps: [OnceLock<Mmap>; Segment::STEPS],
 }
 
@@ -249,13 +254,30 @@ impl Segment {
     /// Wrap an open file. It stays unmapped until [`Segment::seal`].
     #[must_use]
     pub fn new(id: SegmentId, file: File) -> Self {
-        Self { id, file, map: OnceLock::new(), steps: Default::default() }
+        Self {
+            id,
+            file,
+            map: OnceLock::new(),
+            tombstones: AtomicU64::new(0),
+            steps: Default::default(),
+        }
     }
 
     /// The segment's identity.
     #[must_use]
     pub fn id(&self) -> SegmentId {
         self.id
+    }
+
+    /// How many tombstones a part holds, as noted by [`Segment::entomb`].
+    #[must_use]
+    pub fn tombstones(&self) -> u64 {
+        self.tombstones.load(Ordering::Relaxed)
+    }
+
+    /// Note that this segment holds `count` tombstones.
+    pub fn entomb(&self, count: u64) {
+        self.tombstones.store(count, Ordering::Relaxed);
     }
 
     /// The underlying file.
@@ -353,7 +375,7 @@ impl Segment {
 
 /// The open segments, addressed by slots that never move. Slots are handed
 /// out in order but can be freed in any order, so slot order is not log
-/// order. A slot can be reserved for a segment that is still being written.
+/// order.
 ///
 /// Each table wraps its segments in an [`Arc`] of its own. Readers of
 /// different shards then count their references in different places, instead of
@@ -361,22 +383,11 @@ impl Segment {
 #[derive(Clone, Default)]
 pub struct Table {
     first: u32,
-    slots: Vec<Slot>,
+    slots: Vec<Option<Handle>>,
 }
 
 /// One table's reference to an open segment.
 pub type Handle = Arc<Arc<Segment>>;
-
-/// What one slot of a [`Table`] holds.
-#[derive(Clone)]
-pub enum Slot {
-    /// Nothing yet: kept for [`Table::install`].
-    Reserved,
-    /// An open segment.
-    Open(Handle),
-    /// Nothing ever again. Freed slots at the front are dropped.
-    Free,
-}
 
 impl Table {
     /// The first slot that was not freed and dropped.
@@ -392,51 +403,36 @@ impl Table {
         self.first.checked_add(len).expect("fewer than 2^32 rotations")
     }
 
-    /// Append a segment, or `None` to reserve a slot for [`Table::install`].
-    pub fn push(&mut self, segment: Option<Arc<Segment>>) {
-        self.slots.push(segment.map_or(Slot::Reserved, |segment| Slot::Open(Arc::new(segment))));
-    }
-
-    /// Fill a reserved slot.
-    pub fn install(&mut self, slot: u32, segment: Arc<Segment>) {
-        let place = &mut self.slots[(slot - self.first) as usize];
-        assert!(matches!(place, Slot::Reserved), "slot reserved for one segment");
-        *place = Slot::Open(Arc::new(segment));
+    /// Append a segment.
+    pub fn push(&mut self, segment: Arc<Segment>) {
+        self.slots.push(Some(Arc::new(segment)));
     }
 
     /// The segment at `slot`.
     #[must_use]
     pub fn get(&self, slot: u32) -> Option<&Handle> {
-        match self.slots.get(slot.checked_sub(self.first)? as usize)? {
-            Slot::Open(handle) => Some(handle),
-            Slot::Reserved | Slot::Free => None,
-        }
+        self.slots.get(slot.checked_sub(self.first)? as usize)?.as_ref()
     }
 
     /// Every open segment with its slot, in slot order.
     #[must_use]
     pub fn segments(&self) -> Vec<(u32, Arc<Segment>)> {
-        let open = |(i, slot): (u32, &Slot)| match slot {
-            Slot::Open(handle) => Some((i, Arc::clone(&**handle))),
-            Slot::Reserved | Slot::Free => None,
-        };
-        (self.first..).zip(&self.slots).filter_map(open).collect()
+        (self.first..)
+            .zip(&self.slots)
+            .filter_map(|(i, s)| Some((i, Arc::clone(s.as_deref()?))))
+            .collect()
     }
 
-    /// Free `slots`, open or reserved, and drop the freed ones at the front.
-    /// Returns the segments so the caller can unmap them after releasing its
-    /// lock. Slots already gone are skipped.
+    /// Free `slots` and drop the freed ones at the front. Returns the segments
+    /// so the caller can unmap them after releasing its lock. Slots already
+    /// gone are skipped.
     pub fn free(&mut self, slots: impl IntoIterator<Item = u32>) -> Vec<Handle> {
         let mut old = Vec::new();
         for slot in slots {
-            let place = slot.checked_sub(self.first).and_then(|i| self.slots.get_mut(i as usize));
-            if let Some(Slot::Open(handle)) =
-                place.map(|place| std::mem::replace(place, Slot::Free))
-            {
-                old.push(handle);
-            }
+            let at = slot.checked_sub(self.first).map(|at| at as usize);
+            old.extend(at.and_then(|at| self.slots.get_mut(at)).and_then(Option::take));
         }
-        let front = self.slots.iter().take_while(|slot| matches!(slot, Slot::Free)).count();
+        let front = self.slots.iter().take_while(|slot| slot.is_none()).count();
         self.slots.drain(..front);
         self.first += u32::try_from(front).expect("open descriptor limit");
         old

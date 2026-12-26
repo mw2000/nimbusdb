@@ -14,10 +14,10 @@ mod log;
 pub use log::{Log, SEAL_SECONDS, Stage, Turn, UNSEALED, Writer};
 
 mod merge;
-pub use merge::Merge;
+pub use merge::{Merge, Pick};
 
 mod sealer;
 pub use sealer::{Pending, Sealer};
 
 mod segment;
-pub use segment::{Directory, Entry, Handle, Kind, Segment, SegmentId, Slot, Table};
+pub use segment::{Directory, Entry, Handle, Kind, Segment, SegmentId, Table};
