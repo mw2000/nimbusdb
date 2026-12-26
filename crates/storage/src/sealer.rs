@@ -52,7 +52,7 @@ impl Pending {
         if let Err(error) = self.hint.save(&dir.join(id.hint()), self.len) {
             warn!(%error, number = id.number, "Skipped writing a hint file");
         }
-        let next = SegmentId { number: id.number + 1, base: false };
+        let next = SegmentId::log(id.number + 1);
         let tail = Entry { id: next, after: Some(self.len) };
         fs::rename(dir.join(tail.filename()), dir.join(next.filename()))?;
         File::open(dir)?.sync_all()?;

@@ -38,8 +38,8 @@ impl Merge {
     /// otherwise pile up until the kernel makes foreground writes wait.
     pub const SYNC_BYTES: u64 = 16 << 20;
 
-    /// Describe a merge of `sources` into checkpoint `id`, whose table slot is
-    /// already reserved.
+    /// Describe a merge of `sources`, in log order, into checkpoint `id`,
+    /// whose table slot is already reserved.
     #[must_use]
     pub fn new(dir: PathBuf, id: SegmentId, slot: u32, sources: Vec<(u32, Arc<Segment>)>) -> Self {
         Self { dir, id, slot, sources }
@@ -75,8 +75,7 @@ impl Merge {
         span.record("bytes", bytes);
         Sealer::sync(log)?;
         pause()?;
-        fs::rename(merge.dir.join("nimbus.tmp"), merge.dir.join(merge.id.filename()))?;
-        File::open(&merge.dir)?.sync_all()?;
+        merge.id.publish(&merge.dir, &merge.dir.join("nimbus.tmp"))?;
         if let Err(error) = hint.save(&merge.dir.join(merge.id.hint()), bytes) {
             warn!(%error, number = merge.id.number, "Skipped writing a hint file");
         }
@@ -183,6 +182,8 @@ impl Merge {
         let segment = Arc::new(segment);
         log.index().install(self.slot, &segment);
         pause()?;
+        let mut sources: Vec<_> = self.sources.iter().map(|&(slot, _)| slot).collect();
+        sources.sort_unstable();
         let mut records = Records::new(segment.frames()?);
         let mut moves = Vec::new();
         let mut more = true;
@@ -197,7 +198,7 @@ impl Merge {
                     moves.push((change.key, offset));
                 }
             }
-            log.index().relocate(self.slot, &moves);
+            log.index().relocate(&sources, self.slot, &moves);
             pause()?;
         }
         if records.end() == segment.frames()?.len() { Ok(()) } else { Err(CORRUPT.into()) }

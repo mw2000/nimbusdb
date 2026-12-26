@@ -703,6 +703,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "memmap2",
  "metrics",
+ "tempfile",
  "tracing",
 ]
 

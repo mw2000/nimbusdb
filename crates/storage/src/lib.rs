@@ -1,5 +1,5 @@
-//! Only a log that was never sealed can have a torn tail. A sealed checkpoint supersedes
-//! every log up to its own number, including files left by interrupted cleanup.
+//! Only a log that was never sealed can have a torn tail. A sealed checkpoint or part
+//! supersedes every segment inside its range, including files left by interrupted cleanup.
 
 mod frame;
 pub use frame::{Body, CORRUPT, Change, DELETE, Frame, RECORD, Records};
@@ -20,4 +20,4 @@ mod sealer;
 pub use sealer::{Pending, Sealer};
 
 mod segment;
-pub use segment::{Directory, Entry, Handle, Segment, SegmentId, Table};
+pub use segment::{Directory, Entry, Handle, Kind, Segment, SegmentId, Slot, Table};

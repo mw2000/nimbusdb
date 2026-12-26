@@ -257,14 +257,16 @@ impl Shard {
         self.table.insert_unique(hash, at, |&at| keyed.hash_one(Self::key(arena, at)));
     }
 
-    /// Point `key` at `target` in `slot`, unless it is inline or newer.
-    pub fn relocate(&mut self, hash: u64, key: &[u8], slot: u32, target: u64) {
+    /// Point `key` at `target` in `slot` if it still points into one of the
+    /// sorted `sources`. Slot order is not log order, so a key written since
+    /// can be in any other slot.
+    pub fn relocate(&mut self, hash: u64, key: &[u8], sources: &[u32], slot: u32, target: u64) {
         let Some(&at) = self.table.find(hash, |&at| Self::key(&self.arena, at) == key) else {
             return;
         };
         let entry = &mut self.arena[at as usize..];
         let location = Self::decode(entry).1;
-        if location.slot().is_some_and(|old| old < slot) {
+        if location.slot().is_some_and(|old| sources.binary_search(&old).is_ok()) {
             entry[..Self::HEAD].copy_from_slice(&Self::encode(key, &location.at(slot, target)));
         }
     }
@@ -546,14 +548,14 @@ impl Index {
         found.into_iter().map(load).collect()
     }
 
-    /// Point keys at their value offsets in the checkpoint at `slot`, except
-    /// those written since.
-    pub fn relocate(&self, slot: u32, moves: &[(&[u8], u64)]) {
+    /// Point keys at their value offsets in the segment at `slot`, except
+    /// those written since. `sources` are the sorted slots it was copied from.
+    pub fn relocate(&self, sources: &[u32], slot: u32, moves: &[(&[u8], u64)]) {
         let moves = self.group(moves.iter(), |(key, _)| key);
         for run in moves.chunk_by(|a, b| a.0 == b.0) {
             let mut shard = self.write(run[0].0);
             for &(_, hash, &(key, target)) in run {
-                shard.relocate(hash, key, slot, target);
+                shard.relocate(hash, key, sources, slot, target);
             }
         }
     }
@@ -588,7 +590,15 @@ impl Index {
     /// Close every segment before `slot`, which nothing may point at. Returns
     /// the last references, because unmapping is slow.
     #[must_use]
-    pub fn release(&self, slot: u32) -> Vec<Option<Handle>> {
+    pub fn release(&self, slot: u32) -> Vec<Handle> {
         self.write_all().iter_mut().flat_map(|shard| shard.segments.release(slot)).collect()
+    }
+
+    /// Close the segments at `slots`, which nothing may point at. See
+    /// [`Index::release`].
+    #[must_use]
+    pub fn free(&self, slots: &[u32]) -> Vec<Handle> {
+        let mut shards = self.write_all();
+        shards.iter_mut().flat_map(|shard| shard.segments.free(slots.iter().copied())).collect()
     }
 }

@@ -1,7 +1,10 @@
 //! Segment files are numbered logs. A `.base` file is a sealed checkpoint that
-//! supersedes every log up to and including its own number. Either may have a
-//! `.hint` file beside it, which is advisory and never required.
+//! supersedes every segment up to and including its own number. A
+//! `LAST.FIRST.part` holds the surviving records of logs FIRST to LAST and
+//! supersedes every segment inside that range. Any of them may have a `.hint`
+//! file beside it, which is advisory and never required.
 
+use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::ops::Range;
@@ -15,21 +18,58 @@ use crate::frame::CORRUPT;
 
 const SEAL: &[u8; 8] = b"NDB1END!";
 
-/// A segment's place in the log. Orders by number, with a checkpoint after
-/// the log it supersedes.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// What a segment file holds. Of two segments that cover the same logs, the
+/// later kind supersedes the earlier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// Commits as they were written.
+    Log,
+    /// The surviving records of a run of logs, with a closing seal.
+    Part,
+    /// The surviving records of every log so far, with a closing seal.
+    Base,
+}
+
+/// A segment's place in the log: the logs it covers. Orders by the last of
+/// them, then by kind, so segments that no other supersedes sort in log order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SegmentId {
-    /// The log number, starting at one.
+    /// The last log number it covers, starting at one.
     pub number: u64,
-    /// Whether this is a checkpoint rather than a log.
-    pub base: bool,
+    /// What the file holds.
+    pub kind: Kind,
+    /// The first log number it covers: its own for a log, one for a checkpoint.
+    pub first: u64,
 }
 
 impl SegmentId {
-    /// The file name: `NNNNNNNNNNNNNNNNNNNN.base` or `.log`.
+    /// Log `number`.
+    #[must_use]
+    pub fn log(number: u64) -> Self {
+        Self { number, kind: Kind::Log, first: number }
+    }
+
+    /// The checkpoint of every log up to `number`.
+    #[must_use]
+    pub fn base(number: u64) -> Self {
+        Self { number, kind: Kind::Base, first: 1 }
+    }
+
+    /// The survivors of logs `first` to `last`.
+    #[must_use]
+    pub fn part(first: u64, last: u64) -> Self {
+        Self { number: last, kind: Kind::Part, first }
+    }
+
+    /// The file name: `N.log`, `N.base` or `LAST.FIRST.part`, with every
+    /// number twenty digits long.
     #[must_use]
     pub fn filename(self) -> String {
-        format!("{:020}.{}", self.number, if self.base { "base" } else { "log" })
+        match self.kind {
+            Kind::Log => format!("{:020}.log", self.number),
+            Kind::Part => format!("{:020}.{:020}.part", self.number, self.first),
+            Kind::Base => format!("{:020}.base", self.number),
+        }
     }
 
     /// The name of the advisory hint file beside this segment.
@@ -38,14 +78,39 @@ impl SegmentId {
         format!("{}.hint", self.filename())
     }
 
+    /// Whether `self` makes `other` obsolete: it covers all of its logs, and
+    /// more of them or with a later kind.
+    #[must_use]
+    pub fn supersedes(self, other: Self) -> bool {
+        let inside = self.first <= other.first && other.number <= self.number;
+        let same = (self.first, self.number) == (other.first, other.number);
+        inside && (!same || self.kind > other.kind)
+    }
+
     /// Delete every segment that `self` supersedes, with its hint.
     /// # Errors
     /// Returns filesystem errors. Leftovers are harmless and retried by the
     /// next compaction.
     pub fn supersede(self, dir: &Path) -> io::Result<()> {
-        for old in Entry::scan(dir)?.into_iter().filter(|old| old.id < self) {
+        for old in Entry::scan(dir)?.into_iter().filter(|old| self.supersedes(old.id)) {
             old.remove(dir)?;
         }
+        File::open(dir)?.sync_all()
+    }
+
+    /// Give the finished file at `staged` this segment's name. A hint is only
+    /// checked against itself and the segment length, so one left by an
+    /// earlier file of this name could describe the wrong records: it is
+    /// deleted, durably, before the file takes the name.
+    /// # Errors
+    /// Returns filesystem errors. The old file, if any, keeps the name until
+    /// the rename succeeds.
+    pub fn publish(self, dir: &Path, staged: &Path) -> io::Result<()> {
+        match fs::remove_file(dir.join(self.hint())) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => File::open(dir)?.sync_all()?,
+        }
+        fs::rename(staged, dir.join(self.filename()))?;
         File::open(dir)?.sync_all()
     }
 }
@@ -81,12 +146,46 @@ impl Entry {
         }
     }
 
+    /// Read a file name: a segment, `None` for a hint, or an error for a name
+    /// that is neither.
+    /// # Errors
+    /// Rejects foreign names and parts that cover no logs.
+    pub fn parse(name: &str) -> io::Result<Option<Self>> {
+        let number = |s: &str| {
+            let digits = s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| s.parse::<u64>().ok()).flatten()
+        };
+        let fields: Vec<_> = name.split('.').collect();
+        let (fields, hint) = match fields.split_last() {
+            Some((&"hint", rest)) => (rest, true),
+            _ => (&fields[..], false),
+        };
+        let entry = match *fields {
+            [n, "log"] => number(n).map(|n| Self { id: SegmentId::log(n), after: None }),
+            [n, "base"] => number(n).map(|n| Self { id: SegmentId::base(n), after: None }),
+            [n, first, "part"] => number(n)
+                .zip(number(first))
+                .filter(|&(n, first)| (1..=n).contains(&first))
+                .map(|(n, first)| Self { id: SegmentId::part(first, n), after: None }),
+            [n, len, "tail"] if !hint => number(n)
+                .zip(number(len))
+                .map(|(n, len)| Self { id: SegmentId::log(n), after: Some(len) }),
+            _ => None,
+        };
+        let entry = entry.ok_or_else(Self::foreign)?;
+        Ok((!hint).then_some(entry))
+    }
+
+    /// The error for a directory that holds something else.
+    #[must_use]
+    pub fn foreign() -> io::Error {
+        io::Error::new(CORRUPT, "expected a dedicated Rust NimbusDB directory")
+    }
+
     /// List segments in log order.
     /// # Errors
-    /// Rejects any entry that is not a segment, a hint or the checkpoint
-    /// staging file.
+    /// Rejects any entry that is not a segment, a hint or the staging file.
     pub fn scan(dir: &Path) -> io::Result<Vec<Self>> {
-        let digits = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
         let mut list = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -95,25 +194,39 @@ impl Entry {
             if name == "nimbus.tmp" {
                 continue;
             }
-            let (number, ext) = name.split_once('.').ok_or(CORRUPT)?;
-            let after = ext.strip_suffix(".tail").filter(|len| digits(len));
-            if !digits(number)
-                || !(after.is_some() || matches!(ext, "log" | "base" | "log.hint" | "base.hint"))
-                || !entry.file_type()?.is_file()
-            {
-                return Err(io::Error::new(
-                    CORRUPT,
-                    "expected a dedicated Rust NimbusDB directory",
-                ));
+            let segment = Self::parse(name)?;
+            if !entry.file_type()?.is_file() {
+                return Err(Self::foreign());
             }
-            if !ext.ends_with("hint") {
-                let number = number.parse().map_err(|_| CORRUPT)?;
-                let after = after.map(str::parse).transpose().map_err(|_| CORRUPT)?;
-                list.push(Self { id: SegmentId { number, base: ext == "base" }, after });
-            }
+            list.extend(segment);
         }
         list.sort_unstable();
         Ok(list)
+    }
+
+    /// The segments of `list` that no other one supersedes, in log order.
+    /// Interrupted cleanup can leave superseded ones behind.
+    /// # Errors
+    /// Rejects two segments that overlap without one containing the other,
+    /// and two entries for the same segment.
+    pub fn current(mut list: Vec<Self>) -> io::Result<Vec<Self>> {
+        // Outer segments come before the ones they contain, so each segment
+        // is checked against the innermost open one that reaches it.
+        list.sort_unstable_by_key(|e| (e.id.first, Reverse(e.id.number), Reverse(e.id.kind)));
+        let (mut open, mut current) = (Vec::<SegmentId>::new(), Vec::new());
+        for entry in list {
+            while open.last().is_some_and(|outer| outer.number < entry.id.first) {
+                open.pop();
+            }
+            match open.last() {
+                Some(&outer) if outer.supersedes(entry.id) => (),
+                Some(_) => return Err(CORRUPT.into()),
+                None => current.push(entry),
+            }
+            open.push(entry.id);
+        }
+        current.sort_unstable();
+        Ok(current)
     }
 }
 
@@ -202,13 +315,16 @@ impl Segment {
 
     /// The frames of a sealed segment.
     /// # Errors
-    /// Rejects a checkpoint without its closing seal.
+    /// Rejects a checkpoint or part without its closing seal.
     pub fn frames(&self) -> io::Result<&[u8]> {
         let bytes = self.map.get().expect("sealed segment");
-        if self.id.base { Ok(bytes.strip_suffix(SEAL).ok_or(CORRUPT)?) } else { Ok(bytes) }
+        match self.id.kind {
+            Kind::Log => Ok(bytes),
+            Kind::Part | Kind::Base => Ok(bytes.strip_suffix(SEAL).ok_or(CORRUPT)?),
+        }
     }
 
-    /// The bytes that mark a checkpoint as completely written.
+    /// The bytes that mark a checkpoint or part as completely written.
     #[must_use]
     pub fn closing() -> &'static [u8] {
         SEAL
@@ -235,9 +351,9 @@ impl Segment {
     }
 }
 
-/// The open segments, addressed by slots that stay stable while compaction
-/// drops old segments from the front. A slot can be reserved for a checkpoint
-/// that is still being written.
+/// The open segments, addressed by slots that never move. Slots are handed
+/// out in order but can be freed in any order, so slot order is not log
+/// order. A slot can be reserved for a segment that is still being written.
 ///
 /// Each table wraps its segments in an [`Arc`] of its own. Readers of
 /// different shards then count their references in different places, instead of
@@ -245,11 +361,22 @@ impl Segment {
 #[derive(Clone, Default)]
 pub struct Table {
     first: u32,
-    slots: Vec<Option<Handle>>,
+    slots: Vec<Slot>,
 }
 
 /// One table's reference to an open segment.
 pub type Handle = Arc<Arc<Segment>>;
+
+/// What one slot of a [`Table`] holds.
+#[derive(Clone)]
+pub enum Slot {
+    /// Nothing yet: kept for [`Table::install`].
+    Reserved,
+    /// An open segment.
+    Open(Handle),
+    /// Nothing ever again. Freed slots at the front are dropped.
+    Free,
+}
 
 impl Table {
     /// The slot the next [`Table::push`] fills.
@@ -261,36 +388,57 @@ impl Table {
 
     /// Append a segment, or `None` to reserve a slot for [`Table::install`].
     pub fn push(&mut self, segment: Option<Arc<Segment>>) {
-        self.slots.push(segment.map(Arc::new));
+        self.slots.push(segment.map_or(Slot::Reserved, |segment| Slot::Open(Arc::new(segment))));
     }
 
     /// Fill a reserved slot.
     pub fn install(&mut self, slot: u32, segment: Arc<Segment>) {
         let place = &mut self.slots[(slot - self.first) as usize];
-        assert!(place.is_none(), "slot reserved for one checkpoint");
-        *place = Some(Arc::new(segment));
+        assert!(matches!(place, Slot::Reserved), "slot reserved for one segment");
+        *place = Slot::Open(Arc::new(segment));
     }
 
     /// The segment at `slot`.
     #[must_use]
     pub fn get(&self, slot: u32) -> Option<&Handle> {
-        self.slots.get(slot.checked_sub(self.first)? as usize)?.as_ref()
+        match self.slots.get(slot.checked_sub(self.first)? as usize)? {
+            Slot::Open(handle) => Some(handle),
+            Slot::Reserved | Slot::Free => None,
+        }
     }
 
-    /// Every open segment with its slot.
+    /// Every open segment with its slot, in slot order.
     #[must_use]
     pub fn segments(&self) -> Vec<(u32, Arc<Segment>)> {
-        (self.first..)
-            .zip(&self.slots)
-            .filter_map(|(i, s)| Some((i, Arc::clone(s.as_deref()?))))
-            .collect()
+        let open = |(i, slot): (u32, &Slot)| match slot {
+            Slot::Open(handle) => Some((i, Arc::clone(&**handle))),
+            Slot::Reserved | Slot::Free => None,
+        };
+        (self.first..).zip(&self.slots).filter_map(open).collect()
     }
 
-    /// Remove every slot before `slot`, returning the segments so the caller
-    /// can unmap them after releasing its lock.
-    pub fn release(&mut self, slot: u32) -> Vec<Option<Handle>> {
-        let old = self.slots.drain(..(slot - self.first) as usize).collect();
-        self.first = slot;
+    /// Free every slot before `slot`, reserved ones included. See
+    /// [`Table::free`].
+    pub fn release(&mut self, slot: u32) -> Vec<Handle> {
+        self.free(self.first..slot)
+    }
+
+    /// Free `slots`, open or reserved, and drop the freed ones at the front.
+    /// Returns the segments so the caller can unmap them after releasing its
+    /// lock. Slots already gone are skipped.
+    pub fn free(&mut self, slots: impl IntoIterator<Item = u32>) -> Vec<Handle> {
+        let mut old = Vec::new();
+        for slot in slots {
+            let place = slot.checked_sub(self.first).and_then(|i| self.slots.get_mut(i as usize));
+            if let Some(Slot::Open(handle)) =
+                place.map(|place| std::mem::replace(place, Slot::Free))
+            {
+                old.push(handle);
+            }
+        }
+        let front = self.slots.iter().take_while(|slot| matches!(slot, Slot::Free)).count();
+        self.slots.drain(..front);
+        self.first += u32::try_from(front).expect("open descriptor limit");
         old
     }
 }

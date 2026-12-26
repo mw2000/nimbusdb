@@ -27,7 +27,7 @@ use crate::hint::Hint;
 use crate::index::{Index, Location, Part};
 use crate::merge::Merge;
 use crate::sealer::{Pending, Sealer};
-use crate::segment::{Directory, Entry, Segment, SegmentId};
+use crate::segment::{Directory, Entry, Kind, Segment, SegmentId};
 
 const FRAME_BYTES: &str = "nimbusdb_storage.frame_bytes";
 const HINTS: &str = "nimbusdb_storage.hints_total";
@@ -132,7 +132,7 @@ impl Log {
         let dir = Directory::open(path)?;
         let list = Entry::scan(&dir.path)?;
         span.record("files", list.len());
-        let start = list.iter().rposition(|entry| entry.id.base).unwrap_or(0);
+        let list = Entry::current(list)?;
         let (mut writer, mut sealed) = (Writer::default(), Vec::new());
         let mut log = Self {
             dir,
@@ -147,17 +147,19 @@ impl Log {
             failed: AtomicBool::new(false),
             frame_bytes: histogram!(FRAME_BYTES),
         };
-        for (i, &entry) in list.iter().enumerate().skip(start) {
+        for (i, &entry) in list.iter().enumerate() {
             let id = entry.id;
-            // A tail behind a segment that is not a log cannot come from a crash.
-            if !id.base && writer.last.checked_add(1) != Some(id.number)
-                || entry.after.is_some() && writer.active.as_ref().is_none_or(|s| s.id().base)
+            // Each segment starts after the last, and a checkpoint at one. A
+            // tail behind a segment that is not a log cannot come from a crash.
+            if writer.last.checked_add(1) != Some(id.first)
+                || entry.after.is_some()
+                    && writer.active.as_ref().is_none_or(|s| s.id().kind != Kind::Log)
             {
                 return Err(CORRUPT.into());
             }
             let next = list.get(i + 1).map(|next| next.after);
             // Unless a plain segment follows, the log may be unsealed.
-            let writable = !id.base && next != Some(None);
+            let writable = id.kind == Kind::Log && next != Some(None);
             // An earlier iteration made the predecessor durable and renamed this.
             let path = log.dir.path.join(id.filename());
             let file = File::options().read(true).append(writable).open(path)?;
@@ -190,7 +192,7 @@ impl Log {
         }
         log.replay(&sealed, now)?;
         info!(keys = log.index.len(), "Recovered database");
-        if writer.active.as_ref().is_none_or(|segment| segment.id().base) {
+        if writer.active.as_ref().is_none_or(|segment| segment.id().kind != Kind::Log) {
             log.create(&mut writer, None)?;
         }
         log.writer = Mutex::new(writer);
@@ -274,7 +276,7 @@ impl Log {
         let frames = segment.frames()?;
         let len = frames.len() as u64;
         let span =
-            debug_span!("storage.replay", base = segment.id().base, bytes = len, hint = Empty)
+            debug_span!("storage.replay", kind = ?segment.id().kind, bytes = len, hint = Empty)
                 .entered();
         let hint = Hint::load(
             &self.dir.path.join(segment.id().hint()),
@@ -307,26 +309,24 @@ impl Log {
 
     /// Switch to the next numbered log. The old one is made durable now when
     /// the log is `durable`, and otherwise queued for a [`Sealer`]. `reserve`
-    /// leaves a slot for a checkpoint between the two.
+    /// leaves a slot for a checkpoint between the two, and returns it.
     /// # Errors
     /// Returns sync, creation and directory errors.
-    pub fn rotate(&self, writer: &mut Writer, reserve: bool) -> io::Result<()> {
+    pub fn rotate(&self, writer: &mut Writer, reserve: bool) -> io::Result<Option<u32>> {
         while self.pending().len() >= Sealer::BACKLOG {
             Sealer::step(self)?;
         }
         let segment = writer.active.clone().expect("active log");
         let pending = Pending { segment, hint: std::mem::take(&mut writer.hint), len: writer.end };
-        if reserve {
-            let _ = self.index.push(None);
-        }
+        let slot = reserve.then(|| self.index.push(None));
         self.create(writer, Some(pending.len))?;
         if self.durable {
-            return pending.seal(&self.dir.path);
+            return pending.seal(&self.dir.path).map(|()| slot);
         }
         let mut queue = self.pending();
         queue.push_back(pending);
         gauge!(UNSEALED).set(f64::from(u32::try_from(queue.len()).expect("bounded")));
-        Ok(())
+        Ok(slot)
     }
 
     /// Create the next numbered log and make it active. `after` is the length
@@ -334,7 +334,7 @@ impl Log {
     /// # Errors
     /// Returns creation and directory errors.
     pub fn create(&self, writer: &mut Writer, after: Option<u64>) -> io::Result<()> {
-        let id = SegmentId { number: writer.last.checked_add(1).ok_or(CORRUPT)?, base: false };
+        let id = SegmentId::log(writer.last.checked_add(1).ok_or(CORRUPT)?);
         let _span = debug_span!("storage.create", number = id.number).entered();
         let file = File::options()
             .read(true)
@@ -360,10 +360,12 @@ impl Log {
     pub fn split(&self) -> io::Result<Merge> {
         let mut writer = self.writer();
         self.ready()?;
-        let sources = self.index.read(0).segments.segments();
-        let (id, slot) = (SegmentId { number: writer.last, base: true }, writer.slot + 1);
-        self.rotate(&mut writer, true).inspect_err(|_| self.fail())?;
-        Ok(Merge::new(self.dir.path.clone(), id, slot, sources))
+        let mut sources = self.index.read(0).segments.segments();
+        // Slots are not in log order once any were freed out of order.
+        sources.sort_unstable_by_key(|(_, segment)| segment.id());
+        let id = SegmentId::base(writer.last);
+        let slot = self.rotate(&mut writer, true).inspect_err(|_| self.fail())?;
+        Ok(Merge::new(self.dir.path.clone(), id, slot.expect("reserved"), sources))
     }
 
     /// The key directory.
