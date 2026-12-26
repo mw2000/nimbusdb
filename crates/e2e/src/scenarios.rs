@@ -97,6 +97,51 @@ impl Scenarios {
         Ok(())
     }
 
+    /// Commit from more threads than cores so that commits share writes, with
+    /// logs so small that groups cross them. Every caller must see its own
+    /// commit as soon as it returns, and the watcher must see each commit
+    /// once, in the order that decided the final values.
+    /// # Errors
+    /// Returns assertion or I/O failures.
+    pub fn grouped_commits(&self, sync_on_commit: bool) -> io::Result<()> {
+        const WRITERS: u8 = 12;
+        const ROUNDS: u16 = 150;
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            Options { sync_on_commit, segment_bytes: 2048, ..Options::default() }.open(dir.path())
+        };
+        let db = open()?;
+        let events = db.watch(2 * usize::from(WRITERS) * usize::from(ROUNDS));
+        thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let db = &db;
+                scope.spawn(move || {
+                    for i in 0..ROUNDS {
+                        let value = [&[writer][..], &i.to_be_bytes(), &[7; 40]].concat();
+                        let mut batch = db.batch();
+                        batch.set(&[writer], &value).expect("set");
+                        batch.set(b"shared", &value).expect("set");
+                        batch.commit().expect("commit");
+                        assert_eq!(db.get(&[writer]).expect("get"), Some(value));
+                    }
+                });
+            }
+        });
+        let events: Vec<_> = events.try_iter().collect();
+        assert_eq!(events.len(), 2 * usize::from(WRITERS) * usize::from(ROUNDS));
+        let mut shared = None;
+        for (commit, pair) in (0..).zip(events.chunks(2)) {
+            assert!(pair.iter().all(|event| event.commit == commit && event.new == pair[0].new));
+            assert_eq!(pair[1].old, shared, "commit={commit} replaced another value");
+            shared.clone_from(&pair[1].new);
+        }
+        assert_eq!(db.get(b"shared")?, shared);
+        let rows = db.scan(b"")?;
+        drop(db);
+        assert_eq!(open()?.scan(b"")?, rows);
+        Ok(())
+    }
+
     /// Leave checkpoint crash debris on disk and verify recovery of each
     /// window: an unfinished staging file, a crash after rename before
     /// cleanup, and a truncated seal.
@@ -236,6 +281,8 @@ impl Scenarios {
     pub fn run_all(&self) -> io::Result<()> {
         self.crash()?;
         self.concurrent_snapshots()?;
+        self.grouped_commits(false)?;
+        self.grouped_commits(true)?;
         self.checkpoint_crash_windows()?;
         self.concurrent_compaction()?;
         self.compaction_crash()?;
@@ -251,6 +298,12 @@ mod tests {
     #[test]
     fn concurrent_snapshots() -> io::Result<()> {
         Scenarios.concurrent_snapshots()
+    }
+
+    #[test]
+    fn grouped_commits() -> io::Result<()> {
+        Scenarios.grouped_commits(false)?;
+        Scenarios.grouped_commits(true)
     }
 
     #[test]

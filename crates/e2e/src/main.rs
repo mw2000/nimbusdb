@@ -15,7 +15,7 @@ fn main() -> io::Result<()> {
     Scenarios.run_all()?;
     writeln!(
         io::stdout(),
-        "passed: killed writer, exclusive lock, concurrent snapshots, checkpoint recovery, \
-         concurrent compaction, killed compaction"
+        "passed: killed writer, exclusive lock, concurrent snapshots, grouped commits, \
+         checkpoint recovery, concurrent compaction, killed compaction"
     )
 }

@@ -2,15 +2,17 @@
 //! Only a log that was never sealed can have a torn tail; recovery truncates
 //! it and drops the logs after it, none of which was ever reported durable.
 //!
-//! One caller at a time owns the end of the log. Readers only ever wait for
+//! Commits are staged in memory. The first caller to find no write in progress
+//! writes everything staged so far, with one write and, when durable, one
+//! sync, while the others wait for it to finish. Readers only ever wait for
 //! the index, never for the disk.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use metrics::{
     Histogram, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
@@ -43,6 +45,17 @@ static DESCRIBE: LazyLock<()> = LazyLock::new(|| {
     describe_counter!(TORN_TAILS, "Recoveries that truncated a torn final append");
 });
 
+/// Commits waiting for a writer, already encoded.
+#[derive(Default)]
+pub struct Stage {
+    frames: Vec<u8>,
+    /// How many commits were ever staged.
+    staged: u64,
+    /// Whether a caller is writing, and how many wait for it.
+    writing: bool,
+    waiting: u32,
+}
+
 /// The end of the log, owned by one caller at a time.
 #[derive(Default)]
 pub struct Writer {
@@ -51,18 +64,46 @@ pub struct Writer {
     last: u64,
     end: u64,
     hint: Hint,
-    /// The commit being written, kept to reuse its buffer.
+    /// The commits being written, swapped with [`Stage`] to reuse both buffers.
     frames: Vec<u8>,
+}
+
+/// The turn of one caller to write what is staged. Ending it lets the next
+/// caller start, even when this one panicked.
+pub struct Turn<'a> {
+    log: &'a Log,
+    staged: u64,
+    done: bool,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            self.log.finished.store(self.staged, Ordering::Release);
+        } else {
+            self.log.fail();
+        }
+        let mut stage = self.log.stage.lock().unwrap_or_else(PoisonError::into_inner);
+        stage.writing = false;
+        // Waking nobody would still cost a system call.
+        if stage.waiting > 0 {
+            self.log.wake.notify_all();
+        }
+    }
 }
 
 /// An exclusively locked segment directory and its in-memory key index.
 ///
-/// Locks are taken in the order writer, gate, pending. The index shards
+/// Locks are taken in the order stage, writer, gate, pending. The index shards
 /// come last and are only ever held for short work in memory.
 pub struct Log {
     dir: Directory,
     durable: bool,
     index: Index,
+    stage: Mutex<Stage>,
+    /// How many staged commits are finished. Changes at the end of a write.
+    finished: AtomicU64,
+    wake: Condvar,
     writer: Mutex<Writer>,
     pending: Mutex<VecDeque<Pending>>,
     gate: Mutex<()>,
@@ -71,6 +112,9 @@ pub struct Log {
 }
 
 impl Log {
+    /// How often to check for a finished write before sleeping.
+    const SPINS: u32 = 512;
+
     /// Recover the latest checkpoint and subsequent writes at Unix time `now`
     /// in nanoseconds, taking an exclusive process lock on the directory.
     /// With `durable`, every commit and rotation is synced before it returns.
@@ -88,6 +132,9 @@ impl Log {
             dir,
             durable,
             index: Index::new(),
+            stage: Mutex::default(),
+            finished: AtomicU64::new(0),
+            wake: Condvar::new(),
             writer: Mutex::default(),
             pending: Mutex::default(),
             gate: Mutex::default(),
@@ -292,6 +339,11 @@ impl Log {
         &self.dir.path
     }
 
+    /// Own the commits that wait for a writer.
+    pub fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().expect("commit panicked")
+    }
+
     /// Own the end of the log.
     pub fn writer(&self) -> MutexGuard<'_, Writer> {
         self.writer.lock().expect("writer panicked")
@@ -331,9 +383,11 @@ impl Log {
         Ok(())
     }
 
-    /// Commit `changes` as one atomic frame, rotating at `limit` bytes.
-    /// `publish` must call its second argument to make the commit visible to
-    /// readers. Returns whether the log rotated.
+    /// Commit `changes` as one atomic frame, rotating at `limit` bytes. This
+    /// call may write commits staged by others, or find its own already done.
+    /// `publish` runs once per commit written here, in log order, and must
+    /// call its second argument to make that commit visible to readers.
+    /// Returns whether the log rotated.
     /// # Errors
     /// Rejects empty, invalid or oversized commits. Reopen after a write or
     /// sync error.
@@ -344,11 +398,52 @@ impl Log {
         limit: u64,
         publish: impl FnMut(Body<'_>, &mut dyn FnMut()),
     ) -> io::Result<bool> {
-        let mut writer = self.writer();
         self.ready()?;
+        let mut stage = self.stage();
+        Frame::encode(&mut stage.frames, changes)?;
+        stage.staged += 1;
+        let ticket = stage.staged;
+        while stage.writing {
+            stage = self.wait(stage);
+            if self.finished.load(Ordering::Acquire) >= ticket {
+                return Ok(false);
+            }
+        }
+        // The turn before this one may have failed and left a torn frame.
+        self.ready()?;
+        // Taken first, so that a panic here cannot leave a turn that never ends.
+        let mut writer = self.writer();
+        stage.writing = true;
+        let mut turn = Turn { log: self, staged: stage.staged, done: false };
         writer.frames.clear();
-        Frame::encode(&mut writer.frames, changes)?;
-        self.write(&mut writer, now, limit, publish).inspect_err(|_| self.fail())
+        std::mem::swap(&mut stage.frames, &mut writer.frames);
+        drop(stage);
+        let result = self.write(&mut writer, now, limit, publish);
+        drop(writer);
+        turn.done = result.is_ok();
+        result
+    }
+
+    /// Wait until the write in progress has probably finished.
+    pub fn wait<'a>(&'a self, stage: MutexGuard<'a, Stage>) -> MutexGuard<'a, Stage> {
+        let before = self.finished.load(Ordering::Acquire);
+        let finished = || self.finished.load(Ordering::Acquire) != before;
+        drop(stage);
+        // A buffered write is shorter than going to sleep and waking up. A
+        // sync is not.
+        for _ in 0..if self.durable { 0 } else { Self::SPINS } {
+            if finished() {
+                return self.stage();
+            }
+            std::hint::spin_loop();
+        }
+        let mut stage = self.stage();
+        if stage.writing && !finished() {
+            stage.waiting += 1;
+            stage = self.wake.wait(stage).expect("commit panicked");
+            stage.waiting -= 1;
+        }
+        stage
     }
 
     /// Write and publish every frame the `writer` took. See [`Log::commit`].

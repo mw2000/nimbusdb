@@ -182,7 +182,8 @@ impl Db {
     }
 
     /// Commit at the fixed clock reading `now`, so a caller that already read
-    /// the clock does not pay for a second read.
+    /// the clock does not pay for a second read. Concurrent commits may share
+    /// one write and one sync.
     /// # Errors
     /// See [`Self::commit`].
     pub fn commit_at<'a>(

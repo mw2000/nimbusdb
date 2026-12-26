@@ -16,7 +16,7 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Writes go to the OS page cache by default. Call `sync()` to flush them to disk, or enable `Options::sync_on_commit` for every write.
+Writes go to the OS page cache by default. Call `sync()` to flush them to disk, or enable `Options::sync_on_commit` for every write. Threads that write at the same time share one flush.
 
 Call `compact()` to reclaim the space held by old values. Reads and writes continue while it runs. Sealed files get small hint files beside them, so a large database opens without reading its values.
 

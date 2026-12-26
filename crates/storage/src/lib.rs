@@ -11,7 +11,7 @@ mod index;
 pub use index::{Entries, INLINE, Index, Location, Shard, Storage};
 
 mod log;
-pub use log::{Log, SEAL_SECONDS, UNSEALED, Writer};
+pub use log::{Log, SEAL_SECONDS, Stage, Turn, UNSEALED, Writer};
 
 mod merge;
 pub use merge::Merge;
