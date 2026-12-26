@@ -20,7 +20,7 @@ Writes go to the OS page cache by default. Call `sync()` to flush them to disk, 
 
 Call `compact()` to reclaim the space held by old values. Reads and writes continue while it runs. Sealed files get small hint files beside them, so a large database opens without reading its values.
 
-Every operation emits a tracing span, and counters and latency histograms are recorded under the `nimbusdb.*` and `nimbusdb_storage.*` metrics. See `crates/core/examples/telemetry.rs` for a Prometheus exporter and optional OTLP setup.
+Every operation emits a tracing span, and counters and latency histograms are recorded under the `nimbusdb.*` and `nimbusdb_storage.*` metrics. Install your metrics recorder before you open the database. See `crates/core/examples/telemetry.rs` for a Prometheus exporter and optional OTLP setup.
 
 NimbusDB is experimental. Use a dedicated directory. It can't read databases created by the old Go implementation.
 

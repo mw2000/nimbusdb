@@ -9,7 +9,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+use metrics::{
+    Histogram, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
+};
 use tracing::field::Empty;
 use tracing::{debug_span, info, info_span, trace_span, warn};
 
@@ -50,6 +52,7 @@ pub struct Log {
     durable: bool,
     pending: VecDeque<Pending>,
     gate: Arc<Mutex<()>>,
+    frame_bytes: Histogram,
 }
 
 impl Log {
@@ -77,6 +80,7 @@ impl Log {
             durable,
             pending: VecDeque::new(),
             gate: Arc::default(),
+            frame_bytes: histogram!(FRAME_BYTES),
         };
         for (i, &entry) in list.iter().enumerate().skip(start) {
             let id = entry.id;
@@ -395,7 +399,7 @@ impl Log {
         })?;
         span.record("bytes", self.buffer.len());
         let frame_bytes = u32::try_from(self.buffer.len()).expect("bounded frame");
-        histogram!(FRAME_BYTES).record(f64::from(frame_bytes));
+        self.frame_bytes.record(f64::from(frame_bytes));
         self.failed = true;
         if self.end > 0 && self.end + self.buffer.len() as u64 > limit {
             self.rotate(false)?;

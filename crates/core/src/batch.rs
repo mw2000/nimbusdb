@@ -12,7 +12,6 @@ use tracing::debug_span;
 use tracing::field::Empty;
 
 use crate::db::{DEFAULT_TTL, Db};
-use crate::observe::Observe;
 
 /// Staged state for one key inside a [`Batch`].
 pub struct Pending {
@@ -114,7 +113,7 @@ impl<'a> Batch<'a> {
             bytes = self.bytes,
             otel.status_code = Empty
         );
-        Observe::measure("batch", span, || {
+        self.db.observe().batch.measure(span, || {
             if self.pending.is_empty() {
                 return Ok(());
             }

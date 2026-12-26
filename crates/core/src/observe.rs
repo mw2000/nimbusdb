@@ -4,6 +4,7 @@ use std::io;
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use metrics::{Counter, Histogram};
 use tracing::Span;
 
 const OPERATIONS: &str = "nimbusdb.operations_total";
@@ -22,40 +23,98 @@ static DESCRIBE: LazyLock<()> = LazyLock::new(|| {
     metrics::describe_counter!(WATCH_OVERFLOWS, "Subscriptions lost to full queues");
 });
 
-/// The instrumentation boundary. Measure wraps a public operation in its span
-/// and records its latency and outcome; counters and histograms are described
-/// on first use so a recorder installed before opening the database sees them.
-pub struct Observe;
+/// The outcomes and latency of one public operation.
+pub struct Meter {
+    name: &'static str,
+    ok: Counter,
+    error: Counter,
+    seconds: Histogram,
+}
 
-impl Observe {
-    /// Run `work` inside `span`, recording latency and ok/error outcome for
-    /// `op`. Errors mark the span `ERROR` and emit an error event.
+impl Meter {
+    /// Register the metrics of the operation called `name`.
+    #[must_use]
+    pub fn new(name: &'static str) -> Self {
+        LazyLock::force(&DESCRIBE);
+        Self {
+            name,
+            ok: metrics::counter!(OPERATIONS, "operation" => name, "outcome" => "ok"),
+            error: metrics::counter!(OPERATIONS, "operation" => name, "outcome" => "error"),
+            seconds: metrics::histogram!(OPERATION_SECONDS, "operation" => name),
+        }
+    }
+
+    /// Run `work` inside `span`, recording its latency and outcome. Errors
+    /// mark the span `ERROR` and emit an error event.
     /// # Errors
     /// Returns the error from `work` unchanged.
-    pub fn measure<T>(
-        op: &'static str,
-        span: Span,
-        work: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<T> {
-        LazyLock::force(&DESCRIBE);
+    pub fn measure<T>(&self, span: Span, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let span = span.entered();
         let start = Instant::now();
         let result = work();
-        metrics::histogram!(OPERATION_SECONDS, "operation" => op)
-            .record(start.elapsed().as_secs_f64());
+        self.seconds.record(start.elapsed().as_secs_f64());
         if let Err(error) = &result {
-            metrics::counter!(OPERATIONS, "operation" => op, "outcome" => "error").increment(1);
+            self.error.increment(1);
             span.record("otel.status_code", "ERROR");
-            tracing::error!(operation = op, error.kind = ?error.kind(), "Database operation failed");
+            tracing::error!(operation = self.name, error.kind = ?error.kind(), "Database operation failed");
         } else {
-            metrics::counter!(OPERATIONS, "operation" => op, "outcome" => "ok").increment(1);
+            self.ok.increment(1);
         }
         result
     }
+}
 
-    /// Count a point read hit or miss.
-    pub fn read(hit: bool) {
-        metrics::counter!(READS, "result" => if hit { "hit" } else { "miss" }).increment(1);
+/// The instrumentation boundary: one meter per public operation. Handles are
+/// registered once, when the database opens, because looking them up costs
+/// more than a cached read. Install a recorder before that.
+pub struct Observe {
+    /// [`crate::Db::set`] and [`crate::Db::set_with_ttl`].
+    pub set: Meter,
+    /// [`crate::Db::delete`].
+    pub delete: Meter,
+    /// [`crate::Batch::commit`].
+    pub batch: Meter,
+    /// [`crate::Db::get`] and [`crate::Db::get_into`].
+    pub get: Meter,
+    /// [`crate::Db::keys`].
+    pub keys: Meter,
+    /// [`crate::Db::scan`].
+    pub scan: Meter,
+    /// [`crate::Db::sync`].
+    pub sync: Meter,
+    /// [`crate::Db::seal`].
+    pub seal: Meter,
+    /// [`crate::Db::compact`].
+    pub compact: Meter,
+    /// Point reads that found a live value.
+    pub hits: Counter,
+    /// Point reads that did not.
+    pub misses: Counter,
+}
+
+impl Default for Observe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Observe {
+    /// Register every metric with the current recorder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            set: Meter::new("set"),
+            delete: Meter::new("delete"),
+            batch: Meter::new("batch"),
+            get: Meter::new("get"),
+            keys: Meter::new("keys"),
+            scan: Meter::new("scan"),
+            sync: Meter::new("sync"),
+            seal: Meter::new("seal"),
+            compact: Meter::new("compact"),
+            hits: metrics::counter!(READS, "result" => "hit"),
+            misses: metrics::counter!(READS, "result" => "miss"),
+        }
     }
 
     /// Count a watch disconnect caused by a full queue.

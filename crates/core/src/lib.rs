@@ -12,4 +12,4 @@ mod event;
 pub use event::Event;
 
 mod observe;
-pub use observe::Observe;
+pub use observe::{Meter, Observe};

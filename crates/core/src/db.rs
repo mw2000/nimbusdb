@@ -14,7 +14,7 @@ use tracing::{debug_span, info_span};
 
 use crate::batch::Batch;
 use crate::event::Event;
-use crate::observe::Observe;
+use crate::observe::{Meter, Observe};
 
 /// The default lifetime of a value set with [`Db::set`] or [`Batch::set`].
 pub const DEFAULT_TTL: Duration = Duration::from_secs(7 * 86_400);
@@ -67,7 +67,7 @@ impl Options {
             sync = self.sync_on_commit,
             otel.status_code = Empty
         );
-        Observe::measure("open", span, || {
+        Meter::new("open").measure(span, || {
             if self.segment_bytes == 0 || self.compact_records == 0 {
                 return Err(ErrorKind::InvalidInput.into());
             }
@@ -78,6 +78,7 @@ impl Options {
             let sealer = background.then(|| Sealer::spawn(log.clone())).transpose()?;
             Ok(Db {
                 options: self,
+                observe: Observe::new(),
                 sealer,
                 log,
                 merging: Mutex::new(()),
@@ -91,6 +92,7 @@ impl Options {
 /// A single writer and concurrent positioned readers.
 pub struct Db {
     options: Options,
+    observe: Observe,
     sealer: Option<Sealer>,
     log: Arc<RwLock<Log>>,
     merging: Mutex<()>,
@@ -104,6 +106,12 @@ impl Db {
     /// See [`Options::open`].
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Options::default().open(path)
+    }
+
+    /// The metrics of this database.
+    #[must_use]
+    pub fn observe(&self) -> &Observe {
+        &self.observe
     }
 
     /// The current clock reading, in nanoseconds since the Unix epoch.
@@ -145,7 +153,7 @@ impl Db {
             value_bytes = value.len(),
             otel.status_code = Empty
         );
-        Observe::measure("set", span, || {
+        self.observe.set.measure(span, || {
             let now = self.now();
             let change = Change { key, value: Some(value), expiry: Db::deadline(now, ttl)? };
             change.size()?;
@@ -158,7 +166,7 @@ impl Db {
     /// Returns size or storage errors.
     pub fn delete(&self, key: &[u8]) -> io::Result<()> {
         let span = debug_span!("db.delete", key_bytes = key.len(), otel.status_code = Empty);
-        Observe::measure("delete", span, || {
+        self.observe.delete.measure(span, || {
             let change = Change { key, value: None, expiry: 0 };
             change.size()?;
             self.commit(std::iter::once(change))
@@ -250,10 +258,10 @@ impl Db {
     /// Returns storage and checksum failures. Discard `out` on error.
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
         let span = debug_span!("db.get", key_bytes = key.len(), otel.status_code = Empty);
-        Observe::measure("get", span, || {
+        self.observe.get.measure(span, || {
             let found =
                 self.log.read().expect("writer panicked").get(key, (self.options.clock)(), out)?;
-            Observe::read(found);
+            if found { &self.observe.hits } else { &self.observe.misses }.increment(1);
             tracing::debug!(found, value_bytes = out.len(), "Point read resolved");
             Ok(found)
         })
@@ -264,7 +272,7 @@ impl Db {
     /// Fails if a previous commit requires recovery.
     pub fn keys(&self, prefix: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let span = debug_span!("db.keys", prefix_bytes = prefix.len(), otel.status_code = Empty);
-        Observe::measure("keys", span, || {
+        self.observe.keys.measure(span, || {
             self.log.read().expect("writer panicked").keys(prefix, (self.options.clock)())
         })
     }
@@ -274,7 +282,7 @@ impl Db {
     /// Returns storage and checksum failures.
     pub fn scan(&self, prefix: &[u8]) -> io::Result<Rows> {
         let span = debug_span!("db.scan", prefix_bytes = prefix.len(), otel.status_code = Empty);
-        Observe::measure("scan", span, || {
+        self.observe.scan.measure(span, || {
             let log = self.log.read().expect("writer panicked");
             let now = (self.options.clock)();
             log.keys(prefix, now)?
@@ -293,7 +301,7 @@ impl Db {
     /// Returns filesystem sync failures.
     pub fn sync(&self) -> io::Result<()> {
         let span = debug_span!("db.sync", otel.status_code = Empty);
-        Observe::measure("sync", span, || Sealer::sync(&self.log))
+        self.observe.sync.measure(span, || Sealer::sync(&self.log))
     }
 
     /// Make the oldest full log file durable, returning false when none is
@@ -302,7 +310,7 @@ impl Db {
     /// Returns filesystem errors, after which the database must be reopened.
     pub fn seal(&self) -> io::Result<bool> {
         let span = debug_span!("db.seal", otel.status_code = Empty);
-        Observe::measure("seal", span, || Sealer::step(&self.log))
+        self.observe.seal.measure(span, || Sealer::step(&self.log))
     }
 
     /// Replace obsolete records with a sealed checkpoint while reads and
@@ -321,7 +329,7 @@ impl Db {
     /// data is intact either way, and compacting again retries any cleanup.
     pub fn compact_with(&self, pause: impl FnMut() -> io::Result<()>) -> io::Result<()> {
         let span = info_span!("db.compact", otel.status_code = Empty);
-        Observe::measure("compact", span, || {
+        self.observe.compact.measure(span, || {
             let _merging = self.merging.lock().expect("compaction panicked");
             Merge::run(&self.log, self.now(), self.options.compact_records, pause)
         })
