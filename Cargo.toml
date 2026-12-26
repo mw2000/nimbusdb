@@ -16,6 +16,7 @@ crc32fast = "1.5"
 fastrand = "2"
 tempfile = "3"
 ahash = "0.8"
+hashbrown = { version = "0.16", default-features = false }
 memmap2 = "0.9"
 metrics = "0.24"
 tracing = "0.1"

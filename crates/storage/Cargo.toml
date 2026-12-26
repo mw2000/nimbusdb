@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 crc32fast.workspace = true
 ahash.workspace = true
+hashbrown.workspace = true
 memmap2.workspace = true
 metrics.workspace = true
 tracing.workspace = true

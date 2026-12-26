@@ -1,5 +1,5 @@
-//! The database type: open, read, write, watch and compact. A single writer
-//! holds the log lock; readers share it and never block on each other.
+//! The database type: open, read, write, watch and compact. One writer at a
+//! time appends to the log; readers never wait for it or for the disk.
 
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nimbusdb_storage::{Change, Log, Merge, Sealer};
+use nimbusdb_storage::{Body, Change, Log, Merge, Sealer};
 use tracing::field::Empty;
 use tracing::{debug_span, info_span};
 
@@ -29,7 +29,7 @@ pub struct Options {
     pub segment_bytes: u64,
     /// Wait for the filesystem to persist each commit before acknowledging it.
     pub sync_on_commit: bool,
-    /// How many records [`Db::compact`] examines per lock hold. Smaller values
+    /// How many records [`Db::compact`] examines at a time. Smaller values
     /// shorten the longest wait it causes; larger ones finish it sooner.
     pub compact_records: usize,
     /// Make full log files durable on a background thread. Without it, that
@@ -72,7 +72,7 @@ impl Options {
                 return Err(ErrorKind::InvalidInput.into());
             }
             let log = Log::open(path.as_ref(), (self.clock)(), self.sync_on_commit)?;
-            let log = Arc::new(RwLock::new(log));
+            let log = Arc::new(log);
             // A durable log never leaves anything to seal.
             let background = self.background_seal && !self.sync_on_commit;
             let sealer = background.then(|| Sealer::spawn(log.clone())).transpose()?;
@@ -94,7 +94,7 @@ pub struct Db {
     options: Options,
     observe: Observe,
     sealer: Option<Sealer>,
-    log: Arc<RwLock<Log>>,
+    log: Arc<Log>,
     merging: Mutex<()>,
     watch: RwLock<Option<SyncSender<Event>>>,
     sequence: AtomicU64,
@@ -177,72 +177,70 @@ impl Db {
     /// event per changed key and disconnects the watcher on a full queue.
     /// # Errors
     /// On append or sync failure, reopen to resolve the commit outcome.
-    pub fn commit<'a>(&self, changes: impl Iterator<Item = Change<'a>> + Clone) -> io::Result<()> {
+    pub fn commit<'a>(&self, changes: impl Iterator<Item = Change<'a>>) -> io::Result<()> {
         self.commit_at(self.now(), changes)
     }
 
-    /// Publish an iterator of changes as one atomic frame at the fixed clock
-    /// reading `now`, so a caller that already read the clock does not pay for
-    /// a second read. Emits one watch event per changed key and disconnects
-    /// the watcher on a full queue.
+    /// Commit at the fixed clock reading `now`, so a caller that already read
+    /// the clock does not pay for a second read.
     /// # Errors
-    /// On append or sync failure, reopen to resolve the commit outcome.
+    /// See [`Self::commit`].
     pub fn commit_at<'a>(
         &self,
         now: u64,
-        changes: impl Iterator<Item = Change<'a>> + Clone,
+        changes: impl Iterator<Item = Change<'a>>,
     ) -> io::Result<()> {
-        let mut log = self.log.write().expect("writer panicked");
-        while log.backlog() >= Sealer::BACKLOG {
-            drop(log);
-            Sealer::step(&self.log)?;
-            log = self.log.write().expect("writer panicked");
-        }
-        let backlog = log.backlog();
-        let mut events = Vec::new();
-        let watch = self.watch.read().expect("watcher panicked");
-        let commit = self.sequence.load(Ordering::Relaxed);
-        if watch.is_some() {
-            for change in changes.clone() {
-                let mut value = Vec::new();
-                let old = log.get(change.key, now, &mut value)?.then_some(value);
-                let after = change.value.filter(|_| change.expiry > now).map(<[u8]>::to_vec);
-                if old.is_some() || after.is_some() {
-                    events.push(Event { commit, key: change.key.to_vec(), old, new: after });
-                }
-            }
-        }
-        log.append(changes, now, self.options.segment_bytes)?;
-        if log.backlog() > backlog
-            && let Some(sealer) = &self.sealer
-        {
+        let publish = |body: Body<'_>, apply: &mut dyn FnMut()| self.publish(body, now, apply);
+        let rotated = self.log.commit(changes, now, self.options.segment_bytes, publish)?;
+        if rotated && let Some(sealer) = &self.sealer {
             sealer.wake();
         }
-        self.sequence.fetch_add(1, Ordering::Relaxed);
-        // One commit is one event batch; keys arrive in byte order.
-        events.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        let mut disconnect = false;
-        if let Some(tx) = watch.as_ref() {
-            for event in events {
-                match tx.try_send(event) {
-                    Ok(()) => (),
-                    Err(TrySendError::Full(_)) => {
-                        disconnect = true;
-                        Observe::overflow();
-                        break;
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        disconnect = true;
-                        break;
-                    }
+        Ok(())
+    }
+
+    /// Run `apply`, which makes the commit in `body` visible, and tell the
+    /// watcher what it changed. Called with the writer lock held.
+    pub fn publish(&self, body: Body<'_>, now: u64, apply: &mut dyn FnMut()) {
+        let commit = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let watch = self.watch.read().expect("watcher panicked");
+        let Some(tx) = watch.as_ref() else {
+            return apply();
+        };
+        let events = self.events(body, commit, now).inspect_err(|error| {
+            tracing::error!(%error, "Lost a watch event; subscriber must rescan");
+        });
+        apply();
+        let keep = events.is_ok_and(|events| {
+            events.into_iter().all(|event| match tx.try_send(event) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    Observe::overflow();
+                    false
                 }
-            }
-        }
+                Err(TrySendError::Disconnected(_)) => false,
+            })
+        });
         drop(watch);
-        if disconnect {
+        if !keep {
             *self.watch.write().expect("watcher panicked") = None;
         }
-        Ok(())
+    }
+
+    /// The events for a commit that is not visible yet, in key byte order.
+    /// # Errors
+    /// Returns failures to read the values it replaces.
+    pub fn events(&self, mut body: Body<'_>, commit: u64, now: u64) -> io::Result<Vec<Event>> {
+        let mut events = Vec::new();
+        while let Some((change, _)) = body.advance()? {
+            let mut value = Vec::new();
+            let old = self.log.get(change.key, now, &mut value)?.then_some(value);
+            let after = change.value.filter(|_| change.expiry > now).map(<[u8]>::to_vec);
+            if old.is_some() || after.is_some() {
+                events.push(Event { commit, key: change.key.to_vec(), old, new: after });
+            }
+        }
+        events.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(events)
     }
 
     /// Read a live value. Missing and expired keys return `None`.
@@ -259,8 +257,7 @@ impl Db {
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
         let span = debug_span!("db.get", key_bytes = key.len(), otel.status_code = Empty);
         self.observe.get.measure(span, || {
-            let found =
-                self.log.read().expect("writer panicked").get(key, (self.options.clock)(), out)?;
+            let found = self.log.get(key, self.now(), out)?;
             if found { &self.observe.hits } else { &self.observe.misses }.increment(1);
             tracing::debug!(found, value_bytes = out.len(), "Point read resolved");
             Ok(found)
@@ -273,7 +270,8 @@ impl Db {
     pub fn keys(&self, prefix: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let span = debug_span!("db.keys", prefix_bytes = prefix.len(), otel.status_code = Empty);
         self.observe.keys.measure(span, || {
-            self.log.read().expect("writer panicked").keys(prefix, (self.options.clock)())
+            self.log.ready()?;
+            Ok(self.log.index().keys(prefix, self.now()))
         })
     }
 
@@ -283,16 +281,8 @@ impl Db {
     pub fn scan(&self, prefix: &[u8]) -> io::Result<Rows> {
         let span = debug_span!("db.scan", prefix_bytes = prefix.len(), otel.status_code = Empty);
         self.observe.scan.measure(span, || {
-            let log = self.log.read().expect("writer panicked");
-            let now = (self.options.clock)();
-            log.keys(prefix, now)?
-                .into_iter()
-                .map(|key| {
-                    let mut value = Vec::new();
-                    assert!(log.get(&key, now, &mut value)?);
-                    Ok((key, value))
-                })
-                .collect()
+            self.log.ready()?;
+            self.log.index().scan(prefix, self.now())
         })
     }
 
@@ -335,8 +325,9 @@ impl Db {
         })
     }
 
-    /// Replace the current subscription. A full queue disconnects the watcher;
-    /// rescan after disconnection. Expiry alone does not emit an event.
+    /// Replace the current subscription. A full queue disconnects the watcher,
+    /// as does a replaced value that cannot be read; rescan after
+    /// disconnection. Expiry alone does not emit an event.
     #[must_use]
     pub fn watch(&self, capacity: usize) -> Receiver<Event> {
         let (tx, rx) = mpsc::sync_channel(capacity);

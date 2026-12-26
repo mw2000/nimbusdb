@@ -9,16 +9,16 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use metrics::histogram;
+use metrics::{gauge, histogram};
 use tracing::{debug_span, error, warn};
 
 use crate::hint::Hint;
-use crate::log::{Log, SEAL_SECONDS};
+use crate::log::{Log, SEAL_SECONDS, UNSEALED};
 use crate::segment::{Entry, Segment, SegmentId};
 
 /// A rotated log that is not durable yet.
@@ -32,6 +32,13 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// Hand out this log for sealing, leaving a placeholder without its hint.
+    #[must_use]
+    pub fn take(&mut self) -> Self {
+        let hint = std::mem::take(&mut self.hint);
+        Self { segment: self.segment.clone(), hint, len: self.len }
+    }
+
     /// Sync and map the log, write its hint, then let its successor drop the
     /// `.tail` name. The directory sync also persists the successor's entry.
     /// # Errors
@@ -68,7 +75,7 @@ impl Sealer {
     /// Seal logs in the background whenever [`Sealer::wake`] is called.
     /// # Errors
     /// Returns thread creation failures.
-    pub fn spawn(log: Arc<RwLock<Log>>) -> io::Result<Self> {
+    pub fn spawn(log: Arc<Log>) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = thread::Builder::new().name("nimbusdb-sealer".into()).spawn(move || {
@@ -97,26 +104,25 @@ impl Sealer {
     /// # Errors
     /// Returns filesystem errors, after which the log refuses further use: the
     /// kernel may have dropped the pages, so retrying could falsely succeed.
-    pub fn step(log: &RwLock<Log>) -> io::Result<bool> {
-        let gate = log.read().expect("writer panicked").gate();
-        let _gate = gate.lock().expect("sealer panicked");
-        let Some((pending, dir)) = log.write().expect("writer panicked").begin_seal()? else {
+    pub fn step(log: &Log) -> io::Result<bool> {
+        let _gate = log.gate();
+        log.ready()?;
+        let Some(pending) = log.pending().front_mut().map(Pending::take) else {
             return Ok(false);
         };
-        let result = pending.seal(&dir);
-        let mut log = log.write().expect("writer panicked");
-        match result {
-            Ok(()) => log.finish_seal(),
-            Err(_) => log.fail(),
-        }
-        result.map(|()| true)
+        pending.seal(log.path()).inspect_err(|_| log.fail())?;
+        let mut queue = log.pending();
+        queue.pop_front().expect("one seal at a time");
+        gauge!(UNSEALED).set(f64::from(u32::try_from(queue.len()).expect("bounded")));
+        Ok(true)
     }
 
     /// Seal every rotated log up to and including `number`.
     /// # Errors
     /// See [`Sealer::step`].
-    pub fn through(log: &RwLock<Log>, number: u64) -> io::Result<()> {
-        while log.read().expect("writer panicked").unsealed()?.is_some_and(|n| n <= number) {
+    pub fn through(log: &Log, number: u64) -> io::Result<()> {
+        log.ready()?;
+        while log.pending().front().is_some_and(|front| front.segment.id().number <= number) {
             Self::step(log)?;
         }
         Ok(())
@@ -125,12 +131,10 @@ impl Sealer {
     /// Persist every commit made before this call without blocking others.
     /// # Errors
     /// See [`Sealer::step`].
-    pub fn sync(log: &RwLock<Log>) -> io::Result<()> {
-        let active = log.read().expect("writer panicked").active()?;
+    pub fn sync(log: &Log) -> io::Result<()> {
+        let active = log.active()?;
         Self::through(log, active.id().number - 1)?;
-        active.file().sync_data().inspect_err(|_| {
-            log.write().expect("writer panicked").fail();
-        })
+        active.file().sync_data().inspect_err(|_| log.fail())
     }
 }
 

@@ -2,7 +2,6 @@
 //! supersedes every log up to and including its own number. Either may have a
 //! `.hint` file beside it, which is advisory and never required.
 
-use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
@@ -205,11 +204,18 @@ impl Segment {
 /// The open segments, addressed by slots that stay stable while compaction
 /// drops old segments from the front. A slot can be reserved for a checkpoint
 /// that is still being written.
-#[derive(Default)]
+///
+/// Each table wraps its segments in an [`Arc`] of its own. Readers of
+/// different shards then count their references in different places, instead of
+/// all fighting over one counter in the segment.
+#[derive(Clone, Default)]
 pub struct Table {
     first: u32,
-    slots: VecDeque<Option<Arc<Segment>>>,
+    slots: Vec<Option<Handle>>,
 }
+
+/// One table's reference to an open segment.
+pub type Handle = Arc<Arc<Segment>>;
 
 impl Table {
     /// The slot the next [`Table::push`] fills.
@@ -221,37 +227,34 @@ impl Table {
 
     /// Append a segment, or `None` to reserve a slot for [`Table::install`].
     pub fn push(&mut self, segment: Option<Arc<Segment>>) {
-        self.slots.push_back(segment);
+        self.slots.push(segment.map(Arc::new));
     }
 
     /// Fill a reserved slot.
     pub fn install(&mut self, slot: u32, segment: Arc<Segment>) {
         let place = &mut self.slots[(slot - self.first) as usize];
         assert!(place.is_none(), "slot reserved for one checkpoint");
-        *place = Some(segment);
+        *place = Some(Arc::new(segment));
     }
 
     /// The segment at `slot`.
     #[must_use]
-    pub fn get(&self, slot: u32) -> Option<&Segment> {
-        self.slots.get(slot.checked_sub(self.first)? as usize)?.as_deref()
-    }
-
-    /// The most recently pushed segment, which is the active log once open.
-    #[must_use]
-    pub fn active(&self) -> Option<&Arc<Segment>> {
-        self.slots.back()?.as_ref()
+    pub fn get(&self, slot: u32) -> Option<&Handle> {
+        self.slots.get(slot.checked_sub(self.first)? as usize)?.as_ref()
     }
 
     /// Every open segment with its slot.
     #[must_use]
     pub fn segments(&self) -> Vec<(u32, Arc<Segment>)> {
-        (self.first..).zip(&self.slots).filter_map(|(i, s)| Some((i, s.clone()?))).collect()
+        (self.first..)
+            .zip(&self.slots)
+            .filter_map(|(i, s)| Some((i, Arc::clone(s.as_deref()?))))
+            .collect()
     }
 
     /// Remove every slot before `slot`, returning the segments so the caller
     /// can unmap them after releasing its lock.
-    pub fn release(&mut self, slot: u32) -> Vec<Option<Arc<Segment>>> {
+    pub fn release(&mut self, slot: u32) -> Vec<Option<Handle>> {
         let old = self.slots.drain(..(slot - self.first) as usize).collect();
         self.first = slot;
         old

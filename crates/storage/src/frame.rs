@@ -34,38 +34,59 @@ impl Frame {
         Ok(())
     }
 
-    /// Encode changes into `out`, replacing its contents, calling `on_record`
-    /// with each change and the byte offset of its value within the frame
-    /// body, measured from the end of the header.
+    /// Append one commit frame to `out`, which is left as it was on failure.
     /// # Errors
     /// Rejects empty commits, invalid records and bodies over [`Frame::LIMIT`].
     pub fn encode<'a>(
         out: &mut Vec<u8>,
         changes: impl Iterator<Item = Change<'a>>,
-        mut on_record: impl FnMut(Change<'a>, u64),
     ) -> io::Result<()> {
-        out.clear();
-        out.resize(Self::HEADER, 0);
+        let start = out.len();
+        let result = Self::extend(out, changes);
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    /// Append one commit frame to `out`, which may be left with part of it.
+    /// # Errors
+    /// See [`Frame::encode`].
+    pub fn extend<'a>(
+        out: &mut Vec<u8>,
+        changes: impl Iterator<Item = Change<'a>>,
+    ) -> io::Result<()> {
+        let start = out.len();
+        out.resize(start + Self::HEADER, 0);
+        let body = out.len();
         for change in changes {
-            Self::check_batch(out.len() - Self::HEADER + change.size()?)?;
+            Self::check_batch(out.len() - body + change.size()?)?;
             let value = change.value.unwrap_or_default();
             let len =
                 change.value.map_or(DELETE, |v| u16::try_from(v.len()).expect("bounded value"));
-            out.extend_from_slice(
+            let mut header = [0; RECORD];
+            header[..2].copy_from_slice(
                 &u16::try_from(change.key.len()).expect("bounded key").to_le_bytes(),
             );
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&change.expiry.to_le_bytes());
+            header[2..4].copy_from_slice(&len.to_le_bytes());
+            header[4..].copy_from_slice(&change.expiry.to_le_bytes());
+            out.extend_from_slice(&header);
             out.extend_from_slice(change.key);
-            let value_offset = (out.len() - Self::HEADER) as u64;
-            on_record(change, value_offset);
             out.extend_from_slice(value);
         }
-        if out.len() == Self::HEADER {
+        if out.len() == body {
             return Err(ErrorKind::InvalidInput.into());
         }
-        Self::close(Self::MAGIC, out);
+        Self::close(Self::MAGIC, &mut out[start..]);
         Ok(())
+    }
+
+    /// Cut the first frame off `frames`, which this process just encoded, and
+    /// return it whole. Skips every check that [`Frame::split`] makes.
+    #[must_use]
+    pub fn next(frames: &[u8]) -> (&[u8], &[u8]) {
+        let len = u32::from_le_bytes(frames[4..8].try_into().expect("fixed header"));
+        frames.split_at(Self::HEADER + len as usize)
     }
 
     /// Fill in the envelope header reserved at the front of `block`.

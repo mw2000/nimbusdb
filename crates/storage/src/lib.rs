@@ -8,10 +8,10 @@ mod hint;
 pub use hint::Hint;
 
 mod index;
-pub use index::{INLINE, Index, Location, Storage};
+pub use index::{Entries, INLINE, Index, Location, Shard, Storage};
 
 mod log;
-pub use log::{Log, SEAL_SECONDS};
+pub use log::{Log, SEAL_SECONDS, UNSEALED, Writer};
 
 mod merge;
 pub use merge::Merge;
@@ -20,4 +20,4 @@ mod sealer;
 pub use sealer::{Pending, Sealer};
 
 mod segment;
-pub use segment::{Directory, Entry, Segment, SegmentId, Table};
+pub use segment::{Directory, Entry, Handle, Segment, SegmentId, Table};

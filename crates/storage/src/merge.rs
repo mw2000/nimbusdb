@@ -1,7 +1,7 @@
 //! Compaction beside live traffic. A merge rotates the log, copies the records
 //! the index still points at into a checkpoint, publishes it, then moves the
-//! index over. It takes the log lock for one bounded chunk at a time and never
-//! while syncing the disk.
+//! index over. It locks the index for one bounded chunk at a time and never
+//! touches a file while holding a lock.
 //!
 //! Writes racing with the merge only ever land in logs newer than the
 //! checkpoint, so replaying checkpoint then logs is right at every step. The
@@ -11,12 +11,12 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use tracing::field::Empty;
 use tracing::{debug_span, info_span, warn};
 
-use crate::frame::{CORRUPT, Change, Frame, Records};
+use crate::frame::{Body, CORRUPT, Frame, Records};
 use crate::hint::Hint;
 use crate::index::INLINE;
 use crate::log::Log;
@@ -42,7 +42,7 @@ impl Merge {
         Self { dir, id, slot, sources }
     }
 
-    /// Compact `log` as of Unix time `now`, holding its lock for at most
+    /// Compact `log` as of Unix time `now`, locking the index for at most
     /// `chunk` records at a time. `pause` runs between chunks and steps with
     /// no lock held; its error cancels the merge. Callers must not run two
     /// merges of one log at once.
@@ -53,14 +53,14 @@ impl Merge {
     /// Returns read, checksum, publication or cleanup failures, or the error
     /// from `pause`.
     pub fn run(
-        log: &RwLock<Log>,
+        log: &Log,
         now: u64,
         chunk: usize,
         mut pause: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         assert!(chunk > 0);
         let span = info_span!("storage.compact", live = Empty, bytes = Empty).entered();
-        let merge = log.write().expect("writer panicked").split()?;
+        let merge = log.split()?;
         pause()?;
         Sealer::through(log, merge.id.number)?;
         pause()?;
@@ -80,12 +80,13 @@ impl Merge {
         pause()?;
         merge.relocate(log, segment, chunk, &mut pause)?;
         for keys in expired.chunks(chunk) {
-            log.write().expect("writer panicked").expire(keys, now);
+            for key in keys {
+                log.index().expire(key, now);
+            }
             pause()?;
         }
-        let old = log.write().expect("writer panicked").release(merge.slot);
         // Unmapping is slow, so the last references go away outside the lock.
-        drop(old);
+        drop(log.index().release(merge.slot));
         let Self { dir, id, .. } = merge;
         pause()?;
         id.supersede(&dir)
@@ -97,7 +98,7 @@ impl Merge {
     /// Returns read, checksum and write failures, or the error from `pause`.
     pub fn copy<'a>(
         &'a self,
-        log: &RwLock<Log>,
+        log: &Log,
         now: u64,
         chunk: usize,
         hint: &mut Hint,
@@ -119,6 +120,7 @@ impl Merge {
             let mut records = Records::new(frames);
             let mut more = true;
             while more {
+                log.ready()?;
                 let mut bytes = 0;
                 while staged.len() < chunk && bytes < Self::CHUNK_BYTES {
                     let Some((change, offset)) = records.advance()? else {
@@ -131,23 +133,17 @@ impl Merge {
                         staged.push((change, offset));
                     }
                 }
-                log.read().expect("writer panicked").select(
-                    *slot,
-                    now,
-                    &mut staged,
-                    &mut live,
-                    expired,
-                )?;
+                live.clear();
+                log.index().select(*slot, now, &mut staged, &mut live, expired);
                 if !live.is_empty() {
-                    let body = pos + Frame::HEADER as u64;
-                    let mut locations = live.iter().map(|&(_, location)| location);
-                    let changes = live.iter().map(|&(change, _)| change);
-                    Frame::encode(&mut frame, changes, |change: Change<'_>, offset| {
-                        let location = locations.next().expect("one per change");
-                        let location = location.at(self.slot, body + offset);
-                        hint.push(change.key, Some(&location), body + offset);
-                    })?;
+                    frame.clear();
+                    Frame::encode(&mut frame, live.iter().map(|&(change, _)| change))?;
                     file.write_all(&frame)?;
+                    let mut body = Body::new(&frame[Frame::HEADER..], pos + Frame::HEADER as u64);
+                    for (change, location) in &live {
+                        let (_, offset) = body.advance()?.expect("one per change");
+                        hint.push(change.key, Some(&location.at(self.slot, offset)), offset);
+                    }
                     pos += frame.len() as u64;
                     count += live.len() as u64;
                 }
@@ -171,14 +167,14 @@ impl Merge {
     /// leaves the index split between valid old and new locations.
     pub fn relocate(
         &self,
-        log: &RwLock<Log>,
+        log: &Log,
         segment: Segment,
         chunk: usize,
         pause: &mut impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         let _span = debug_span!("storage.compact.relocate").entered();
         let segment = Arc::new(segment);
-        log.write().expect("writer panicked").install(self.slot, segment.clone());
+        log.index().install(self.slot, &segment);
         pause()?;
         let mut records = Records::new(segment.frames()?);
         let mut moves = Vec::new();
@@ -194,7 +190,7 @@ impl Merge {
                     moves.push((change.key, offset));
                 }
             }
-            log.write().expect("writer panicked").relocate(self.slot, &moves);
+            log.index().relocate(self.slot, &moves);
             pause()?;
         }
         if records.end() == segment.frames()?.len() { Ok(()) } else { Err(CORRUPT.into()) }
