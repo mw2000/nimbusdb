@@ -7,7 +7,9 @@ use std::io;
 use std::os::unix::fs::FileExt;
 
 use fastrand::Rng;
-use nimbusdb_storage::{Change, Dead, Kind, Log, Merge, Pick, RECORD, Records, Sealer, Segment};
+use nimbusdb_storage::{
+    Change, Dead, Entry, Kind, Log, Merge, Pick, RECORD, Records, Sealer, Segment, SegmentId,
+};
 
 /// Commit `changes` as one frame, rotating at `limit` bytes.
 fn commit(log: &Log, changes: &[Change<'_>], now: u64, limit: u64) -> io::Result<()> {
@@ -78,7 +80,23 @@ fn counts_match_files_through_writes_compactions_and_reopens() -> io::Result<()>
                         Sealer::sync(&log)?;
                     }
                     drop(log);
+                    // The contents of a checkpoint are those of a part.
+                    let first = |id: &SegmentId| id.kind == Kind::Part && id.first == 1;
+                    let mut ids = Entry::scan(dir.path())?.into_iter().map(|entry| entry.id);
+                    if let Some(id) = ids.find(first).filter(|_| rng.bool()) {
+                        let path = |name: String| dir.path().join(name);
+                        let base = SegmentId::base(id.number);
+                        if path(id.hint()).exists() {
+                            fs::rename(path(id.hint()), path(base.hint()))?;
+                        }
+                        fs::rename(path(id.filename()), path(base.filename()))?;
+                    }
                     log = Log::open(dir.path(), now.get(), false)?;
+                    // Before writes leave little of it alive.
+                    if log.index().read(0).segments.segments()[0].1.id().kind == Kind::Base {
+                        let pick = Pick { percent: Some(0), limit: 64 };
+                        Merge::run(&log, now.get(), pick, 3, || Ok(()))?;
+                    }
                 }
                 // Writes land between every step, including after the copy and
                 // before the index moves.
@@ -87,6 +105,8 @@ fn counts_match_files_through_writes_compactions_and_reopens() -> io::Result<()>
                     // Unbounded writes could add more logs than this removes.
                     let mut left = 64usize;
                     let percent = rng.bool().then(|| rng.u8(0..=100));
+                    // Large parts split later, once they pass for a checkpoint.
+                    let limit = if rng.bool() { limit } else { 1 << 20 };
                     Merge::run(&log, now.get(), Pick { percent, limit }, chunk, || {
                         for _ in 0..rng.usize(..3).min(left) {
                             left -= 1;

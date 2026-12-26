@@ -11,9 +11,11 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 
+use tracing::warn;
+
 use crate::frame::{CORRUPT, DELETE, Frame, RECORD};
 use crate::index::{INLINE, Location, Storage};
-use crate::segment::Segment;
+use crate::segment::{Segment, SegmentId};
 
 const MAGIC: &[u8; 4] = b"NDBH";
 const TRAILER: &[u8; 4] = b"END!";
@@ -97,6 +99,13 @@ impl Hint {
             _ => File::options().write(true).create_new(true).open(path)?.write_all(&hint.bytes)?,
         }
         Ok(true)
+    }
+
+    /// [`Hint::save`] beside segment `id`, or go without a hint.
+    pub fn store(&mut self, dir: &Path, id: SegmentId, len: u64) {
+        if let Err(error) = self.save(&dir.join(id.hint()), len) {
+            warn!(%error, number = id.number, "Skipped writing a hint file");
+        }
     }
 
     /// Replay the hint at `path` for a segment of `len` bytes at `slot`,

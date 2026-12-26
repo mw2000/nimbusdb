@@ -355,11 +355,10 @@ impl Shard {
         self.table.insert_unique(hash, at, |&at| keyed.hash_one(Self::key(arena, at)));
     }
 
-    /// Point the key of `change`, whose value is not inline, at its copy at
-    /// `target` in `slot`, if it still points into one of the sorted
-    /// `sources`, whose record is then dead. Otherwise a newer write or a
-    /// delete replaced it, so the copy is dead. Slot order is not log order,
-    /// so a newer write can be in any other slot.
+    /// Point the key of `change` at its copy at `target` in `slot`, if it still
+    /// points into one of the sorted `sources`, whose record is then dead.
+    /// Otherwise a newer write or a delete replaced it, so the copy is dead.
+    /// Slot order is not log order, so a newer write can be in any other slot.
     pub fn relocate(
         &mut self,
         hash: u64,

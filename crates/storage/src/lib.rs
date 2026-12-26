@@ -14,7 +14,7 @@ mod log;
 pub use log::{Log, SEAL_SECONDS, Stage, Turn, UNSEALED, Writer};
 
 mod merge;
-pub use merge::{Merge, Pick};
+pub use merge::{Merge, Pick, Walk};
 
 mod sealer;
 pub use sealer::{Pending, Sealer};

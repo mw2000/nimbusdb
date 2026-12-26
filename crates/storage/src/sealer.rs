@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use metrics::{gauge, histogram};
-use tracing::{debug_span, error, warn};
+use tracing::{debug_span, error};
 
 use crate::hint::Hint;
 use crate::log::{Log, SEAL_SECONDS, UNSEALED};
@@ -49,9 +49,7 @@ impl Pending {
         let start = Instant::now();
         self.segment.file().sync_all()?;
         self.segment.seal()?;
-        if let Err(error) = self.hint.save(&dir.join(id.hint()), self.len) {
-            warn!(%error, number = id.number, "Skipped writing a hint file");
-        }
+        self.hint.store(dir, id, self.len);
         let next = SegmentId::log(id.number + 1);
         let tail = Entry { id: next, after: Some(self.len) };
         fs::rename(dir.join(tail.filename()), dir.join(next.filename()))?;

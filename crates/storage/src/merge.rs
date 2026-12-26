@@ -19,14 +19,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tracing::field::Empty;
-use tracing::{debug_span, info_span, warn};
+use tracing::{debug_span, info_span};
 
-use crate::frame::{Body, CORRUPT, Frame, Records};
+use crate::frame::{Body, CORRUPT, Change, Frame, Records};
 use crate::hint::Hint;
 use crate::index::{Dead, INLINE};
 use crate::log::Log;
 use crate::sealer::Sealer;
-use crate::segment::{Kind, Segment, SegmentId};
+use crate::segment::{Entry, Kind, Segment, SegmentId};
 
 /// Which segments a compaction rewrites, and how large it makes the parts.
 #[derive(Clone, Copy)]
@@ -86,7 +86,7 @@ impl Merge {
         pause()?;
         let (mut live, mut bytes) = (0, 0);
         for merge in Self::plan(log, last, pick)? {
-            let copied = merge.rewrite(log, chunk, &mut pause)?;
+            let copied = merge.rewrite(log, pick.limit, chunk, &mut pause)?;
             live += copied.0;
             bytes += copied.1;
         }
@@ -147,22 +147,50 @@ impl Merge {
 
     /// Copy the sources into a part, publish it and move the index over.
     /// Returns how many live records and bytes it holds.
+    ///
+    /// A checkpoint is split into several parts. It hides them until it is
+    /// deleted, so all of them replace it at once.
     /// # Errors
     /// See [`Merge::run`].
     pub fn rewrite(
         self,
         log: &Log,
+        limit: u64,
         chunk: usize,
         pause: &mut impl FnMut() -> io::Result<()>,
     ) -> io::Result<(u64, u64)> {
-        let mut hint = Hint::default();
-        let (segment, live) = self.copy(log, chunk, &mut hint, pause)?;
-        let bytes = segment.frames()?.len() as u64;
+        let base = match &self.sources[..] {
+            [(_, source)] if source.id().kind == Kind::Base => Some(source.id()),
+            _ => None,
+        };
+        if let Some(base) = base {
+            // Parts of an earlier attempt could hide the new ones.
+            base.supersede(&self.dir)?;
+        }
+        let (mut parts, mut live, mut bytes) = (Vec::new(), 0, 0);
+        let mut walk = Walk::new(&self.sources)?;
+        let mut first = self.id.first;
+        while first <= self.id.number {
+            let limit = if base.is_some() { limit } else { u64::MAX };
+            let (segment, mut hint, count) =
+                self.copy(log, first, limit, &mut walk, chunk, pause)?;
+            let (id, len) = (segment.id(), segment.frames()?.len() as u64);
+            if base.is_some() {
+                id.publish(&self.dir, &self.dir.join("nimbus.tmp"))?;
+                hint.store(&self.dir, id, len);
+            }
+            live += count;
+            bytes += len;
+            first = id.number + 1;
+            parts.push((segment, hint));
+        }
         Sealer::sync(log)?;
         pause()?;
-        self.id.publish(&self.dir, &self.dir.join("nimbus.tmp"))?;
-        // From here on recovery may use the part, so the index has to move to
-        // it before the next compaction picks segments. Cancel only after.
+        if base.is_none() {
+            self.id.publish(&self.dir, &self.dir.join("nimbus.tmp"))?;
+        }
+        // From here on recovery may use the parts, so the index has to move to
+        // them before the next compaction picks segments. Cancel only after.
         let mut cancelled = Ok(());
         let mut later = || {
             if cancelled.is_ok() {
@@ -170,38 +198,62 @@ impl Merge {
             }
             Ok(())
         };
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .and_then(|()| {
-                if let Err(error) = hint.save(&self.dir.join(self.id.hint()), bytes) {
-                    warn!(%error, number = self.id.number, "Skipped writing a hint file");
-                }
-                later()?;
-                self.relocate(log, segment, chunk, &mut later)
-            })
-            .inspect_err(|_| log.fail())?;
+        self.switch(log, base, parts, bytes, chunk, &mut later).inspect_err(|_| log.fail())?;
+        cancelled.map(|()| (live, bytes))
+    }
+
+    /// Make recovery use the published `parts` for good, move the index onto
+    /// them and drop the sources. `base` is the checkpoint that hides them.
+    /// # Errors
+    /// Returns checksum and filesystem errors, or the error from `pause`. The
+    /// index and the files may then disagree, so the log must be reopened.
+    pub fn switch(
+        self,
+        log: &Log,
+        base: Option<SegmentId>,
+        parts: Vec<(Segment, Hint)>,
+        bytes: u64,
+        chunk: usize,
+        pause: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let dir = File::open(&self.dir)?;
+        dir.sync_all()?;
+        if let Some(id) = base {
+            Entry { id, after: None }.remove(&self.dir)?;
+            dir.sync_all()?;
+        }
+        pause()?;
+        let whole = parts.len() == 1;
+        for (segment, mut hint) in parts {
+            if base.is_none() {
+                hint.store(&self.dir, segment.id(), bytes);
+            }
+            self.relocate(log, segment, whole, chunk, pause)?;
+        }
         let slots: Vec<_> = self.sources.iter().map(|&(slot, _)| slot).collect();
         // Unmapping is slow, so the last references go away outside the lock.
         drop(log.index().free(&slots));
         let Self { dir, id, sources, .. } = self;
         drop(sources);
-        later()?;
-        // A checkpoint left behind would hide the part that replaced it.
-        id.supersede(&dir).inspect_err(|_| log.fail())?;
-        cancelled.map(|()| (live, bytes))
+        pause()?;
+        if base.is_none() { id.supersede(&dir) } else { Ok(()) }
     }
 
-    /// Copy live records into the staging file and sync it. Returns the mapped
-    /// part and its live record count.
+    /// Copy live records from `walk` into the staging file and sync it, until
+    /// the part holds `limit` bytes. It covers log `first`, and all remaining
+    /// ones once the walk is done. Returns the mapped part, its hint and its
+    /// live record count.
     /// # Errors
     /// Returns read, checksum and write failures, or the error from `pause`.
     pub fn copy(
         &self,
         log: &Log,
+        first: u64,
+        limit: u64,
+        walk: &mut Walk<'_>,
         chunk: usize,
-        hint: &mut Hint,
         pause: &mut impl FnMut() -> io::Result<()>,
-    ) -> io::Result<(Segment, u64)> {
+    ) -> io::Result<(Segment, Hint, u64)> {
         let _span = debug_span!("storage.compact.copy", sources = self.sources.len()).entered();
         let tmp = self.dir.join("nimbus.tmp");
         match fs::remove_file(&tmp) {
@@ -210,61 +262,46 @@ impl Merge {
         }
         let mut file = File::options().read(true).write(true).create_new(true).open(&tmp)?;
         let (mut staged, mut kept) = (Vec::new(), Vec::new());
-        let mut frame = Vec::new();
+        let (mut frame, mut hint) = (Vec::new(), Hint::default());
         let (mut pos, mut synced, mut live, mut tombstones) = (0, 0, 0, 0);
-        for (slot, source) in &self.sources {
-            let frames = source.frames()?;
-            let mut records = Records::new(frames);
-            let mut more = true;
-            while more {
-                log.ready()?;
-                let mut bytes = 0;
-                while staged.len() < chunk && bytes < Self::CHUNK_BYTES {
-                    let Some((change, offset)) = records.advance()? else {
-                        more = false;
-                        break;
-                    };
-                    bytes += change.size()?;
-                    if self.keep || change.value.is_some() {
-                        staged.push((change, offset));
-                    }
+        // The last log number left has to take everything.
+        while !walk.done() && (pos < limit || first == self.id.number) {
+            log.ready()?;
+            let slot = walk.fill(&mut staged, chunk, self.keep)?;
+            kept.clear();
+            log.index().select(slot, self.keep, &mut staged, &mut kept);
+            if !kept.is_empty() {
+                frame.clear();
+                Frame::encode(&mut frame, kept.iter().map(|&(change, _)| change))?;
+                file.write_all(&frame)?;
+                let mut body = Body::new(&frame[Frame::HEADER..], pos + Frame::HEADER as u64);
+                for (change, location) in &kept {
+                    let (_, offset) = body.advance()?.expect("one per change");
+                    // Hints hold no slots, and the part has none yet.
+                    let location = location.map(|location| location.at(0, offset));
+                    hint.push(change.key, location.as_ref(), offset);
+                    *if location.is_some() { &mut live } else { &mut tombstones } += 1;
                 }
-                kept.clear();
-                log.index().select(*slot, self.keep, &mut staged, &mut kept);
-                if !kept.is_empty() {
-                    frame.clear();
-                    Frame::encode(&mut frame, kept.iter().map(|&(change, _)| change))?;
-                    file.write_all(&frame)?;
-                    let mut body = Body::new(&frame[Frame::HEADER..], pos + Frame::HEADER as u64);
-                    for (change, location) in &kept {
-                        let (_, offset) = body.advance()?.expect("one per change");
-                        // Hints hold no slots, and the part has none yet.
-                        let location = location.map(|location| location.at(0, offset));
-                        hint.push(change.key, location.as_ref(), offset);
-                        *if location.is_some() { &mut live } else { &mut tombstones } += 1;
-                    }
-                    pos += frame.len() as u64;
-                    if pos - synced >= Self::SYNC_BYTES {
-                        file.sync_data()?;
-                        synced = pos;
-                    }
+                pos += frame.len() as u64;
+                if pos - synced >= Self::SYNC_BYTES {
+                    file.sync_data()?;
+                    synced = pos;
                 }
-                pause()?;
             }
-            if records.end() != frames.len() {
-                return Err(CORRUPT.into());
-            }
+            pause()?;
         }
         file.write_all(Segment::closing())?;
         file.sync_all()?;
-        let segment = Segment::new(self.id, file);
+        let last = if walk.done() { self.id.number } else { first };
+        let segment = Segment::new(SegmentId::part(first, last), file);
         segment.seal()?;
         segment.entomb(tombstones);
-        Ok((segment, live))
+        Ok((segment, hint, live))
     }
 
-    /// Open the published part to readers and move the index onto it. Walking
-    /// the part also verifies it before its sources go away.
+    /// Open the published part to readers and move the index onto it. `whole`
+    /// says that no other part shares its sources. Walking the part also
+    /// verifies it before its sources go away.
     /// # Errors
     /// Returns checksum failures, or the error from `pause`. Stopping early
     /// leaves the index split between valid old and new locations.
@@ -272,6 +309,7 @@ impl Merge {
         &self,
         log: &Log,
         segment: Segment,
+        whole: bool,
         chunk: usize,
         pause: &mut impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
@@ -292,7 +330,7 @@ impl Merge {
                     break;
                 };
                 match change.value {
-                    Some(value) if value.len() > INLINE => moves.push((change, offset)),
+                    Some(value) if value.len() > INLINE || !whole => moves.push((change, offset)),
                     Some(value) => {
                         copies.add(change.key, u16::try_from(value.len()).expect("inline"));
                     }
@@ -305,6 +343,58 @@ impl Merge {
         if records.end() != segment.frames()?.len() {
             return Err(CORRUPT.into());
         }
-        log.index().adopt(&sources, part, copies, chunk, pause)
+        if whole { log.index().adopt(&sources, part, copies, chunk, pause) } else { Ok(()) }
+    }
+}
+
+/// Reads the records of several segments in turn.
+pub struct Walk<'a> {
+    sources: &'a [(u32, Arc<Segment>)],
+    records: Records<'a>,
+}
+
+impl<'a> Walk<'a> {
+    /// Start at the first of `sources`, which must not be empty.
+    /// # Errors
+    /// Rejects a part without its closing seal.
+    pub fn new(sources: &'a [(u32, Arc<Segment>)]) -> io::Result<Self> {
+        Ok(Self { sources, records: Records::new(sources[0].1.frames()?) })
+    }
+
+    /// Whether every record was read.
+    #[must_use]
+    pub fn done(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    /// Stage the next records of one segment, at most `chunk` of them, and
+    /// return its slot. Tombstones are skipped without `keep`.
+    /// # Errors
+    /// Returns checksum failures, including any torn tail.
+    pub fn fill(
+        &mut self,
+        staged: &mut Vec<(Change<'a>, u64)>,
+        chunk: usize,
+        keep: bool,
+    ) -> io::Result<u32> {
+        let (slot, source) = &self.sources[0];
+        let mut bytes = 0;
+        while staged.len() < chunk && bytes < Merge::CHUNK_BYTES {
+            let Some((change, offset)) = self.records.advance()? else {
+                if self.records.end() != source.frames()?.len() {
+                    return Err(CORRUPT.into());
+                }
+                self.sources = &self.sources[1..];
+                if let Some((_, next)) = self.sources.first() {
+                    self.records = Records::new(next.frames()?);
+                }
+                break;
+            };
+            bytes += change.size()?;
+            if keep || change.value.is_some() {
+                staged.push((change, offset));
+            }
+        }
+        Ok(*slot)
     }
 }

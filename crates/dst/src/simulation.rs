@@ -89,7 +89,12 @@ impl Simulation {
                 0 => self.compact(&db)?,
                 1 => {
                     drop(db);
+                    let aged = self.age()?;
                     db = self.open()?;
+                    if aged {
+                        // Before writes leave little of it alive.
+                        self.compact(&db)?;
+                    }
                 }
                 2..=5 => self.write(&db)?,
                 6..=9 => self.batch(&db)?,
@@ -254,6 +259,35 @@ impl Simulation {
         self.sync(db)
     }
 
+    /// Sometimes compact everything into one part and rename it to the
+    /// checkpoint that builds before parts would have written, which has the
+    /// same contents. Returns whether it did. Segments are small afterwards,
+    /// so that compaction splits it.
+    /// # Errors
+    /// Returns storage failures.
+    pub fn age(&mut self) -> io::Result<bool> {
+        self.options.segment_bytes = self.rng.u64(128..4096);
+        if self.rng.bool() {
+            return Ok(false);
+        }
+        let db =
+            Options { segment_bytes: 1 << 20, ..self.options.clone() }.open(self.dir.path())?;
+        db.compact()?;
+        self.sync(&db)?;
+        drop(db);
+        let Some((number, part)) = self.files("part", "part")?.pop_first() else {
+            return Ok(false);
+        };
+        let base = self.dir.path().join(format!("{number:020}.base"));
+        let hint = |path: &Path| PathBuf::from(format!("{}.hint", path.display()));
+        if hint(&part).exists() {
+            fs::rename(hint(&part), hint(&base))?;
+        }
+        fs::rename(part, base)?;
+        self.options.segment_bytes = self.rng.u64(64..512);
+        Ok(true)
+    }
+
     /// Sync, and remember what must now survive any power loss.
     /// # Errors
     /// Returns storage failures.
@@ -293,7 +327,12 @@ impl Simulation {
         let logs = self.files("log", "tail")?;
         let mut cut = false;
         // Durable logs form a prefix, and only durable ones become a part.
-        let sealed = self.files("log", "part")?.into_keys().last().unwrap_or(0);
+        let sealed = self
+            .files("log", "part")?
+            .into_keys()
+            .chain(self.files("base", "base")?.into_keys())
+            .max()
+            .unwrap_or(0);
         for (number, path) in &logs {
             if *number < sealed {
                 continue;

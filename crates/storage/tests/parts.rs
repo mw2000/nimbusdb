@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use ahash::RandomState;
 use nimbusdb_storage::{
-    Change, Frame, Hint, Kind, Location, Log, Merge, Pick, Records, Segment, SegmentId, Shard,
-    Storage, Table,
+    Change, Entry, Frame, Hint, Kind, Location, Log, Merge, Pick, Records, Segment, SegmentId,
+    Shard, Storage, Table,
 };
 
 const NOW: u64 = 1;
@@ -292,19 +292,63 @@ fn relocation_skips_keys_outside_the_sources() {
 
 #[test]
 fn rewritten_checkpoint_is_not_hidden_by_the_old_one() -> io::Result<()> {
+    // Split into several parts, or rewritten as one.
+    for limit in [8, 450] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        write(path, SegmentId::base(3), &[(b"a", Some(1)), (b"b", Some(1))])?;
+        write(path, SegmentId::log(4), &[(b"a", None)])?;
+        write(path, SegmentId::log(5), &[(b"c", Some(5))])?;
+        let log = Log::open(path, NOW, false)?;
+        // The second run drops the tombstone.
+        for percent in [Some(40), None] {
+            Merge::run(&log, NOW, Pick { percent, limit }, 1, || Ok(()))?;
+            assert!(!path.join(SegmentId::base(3).filename()).exists());
+        }
+        drop(log);
+        assert_eq!(recover(path)?, expect(&[(b"b", 1), (b"c", 5)]));
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_splits_into_parts_all_at_once() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
-    write(path, SegmentId::base(3), &[(b"a", Some(1)), (b"b", Some(1))])?;
-    write(path, SegmentId::log(4), &[(b"a", None)])?;
-    write(path, SegmentId::log(5), &[(b"c", Some(5))])?;
+    let letters: &'static [u8] = b"abcdefghijkl";
+    let old: Vec<Record> = letters.chunks(1).map(|key| (key, Some(1))).collect();
+    write(path, SegmentId::base(4), &old)?;
+    write(path, SegmentId::log(5), &[(b"a", None), (b"b", Some(5))])?;
+    write(path, SegmentId::log(6), &[(b"c", Some(6))])?;
+    let expected = recover_copy(path)?;
+    // Cancel at every pause, and lose the process there as well. Before each
+    // attempt, one that makes a single part leaves it behind.
     let log = Log::open(path, NOW, false)?;
-    // Rewrites the checkpoint alone, then drops the tombstone with log 4.
-    for percent in [Some(40), None] {
-        Merge::run(&log, NOW, Pick { percent, limit: 8 }, 2, || Ok(()))?;
-        assert!(!path.join(SegmentId::base(3).filename()).exists());
-        assert!(path.join(SegmentId::part(1, 3).filename()).exists());
+    let whole = path.join(SegmentId::part(1, 4).filename());
+    let mut finished = false;
+    for cancel in 0.. {
+        let pick = |limit| Pick { percent: Some(10), limit };
+        let left = Merge::run(&log, NOW, pick(4000), 2, || {
+            if whole.exists() { Err(ErrorKind::Interrupted.into()) } else { Ok(()) }
+        });
+        assert!(left.is_err() && whole.exists());
+        let mut pauses = 0;
+        let result = Merge::run(&log, NOW, pick(1000), 2, || {
+            assert_eq!(recover_copy(path)?, expected, "crashed at pause {pauses}");
+            pauses += 1;
+            if pauses > cancel { Err(ErrorKind::Interrupted.into()) } else { Ok(()) }
+        });
+        assert_eq!(rows(&log)?, expected);
+        assert_eq!(recover_copy(path)?, expected);
+        finished = !path.join(SegmentId::base(4).filename()).exists();
+        if finished {
+            break;
+        }
+        assert!(result.is_err());
     }
+    assert!(finished);
     drop(log);
-    assert_eq!(recover(path)?, expect(&[(b"b", 1), (b"c", 5)]));
+    let parts = Entry::scan(path)?.iter().filter(|entry| entry.id.kind == Kind::Part).count();
+    assert_eq!(parts, 3, "nine live records in frames of two");
     Ok(())
 }
