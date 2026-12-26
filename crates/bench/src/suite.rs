@@ -20,7 +20,7 @@ pub struct Suite {
 
 impl Suite {
     /// The engine groups a child process can run.
-    pub const GROUPS: [&str; 4] = ["buffered", "recovery", "amplification", "durable"];
+    pub const GROUPS: [&str; 5] = ["buffered", "recovery", "amplification", "churn", "durable"];
 
     /// Run one group in this process.
     /// # Errors
@@ -34,6 +34,7 @@ impl Suite {
             "recovery" => workload.recovery(dir),
             "reopen" => workload.reopen(dir, "reopen, compacted").map(drop),
             "amplification" => workload.amplification(),
+            "churn" => workload.churn(),
             "durable" => workload.durable(),
             _ => Err("group?".into()),
         }

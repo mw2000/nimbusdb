@@ -1,7 +1,9 @@
 //! What a process can learn about itself: latency, memory, CPU time and I/O.
 
-use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::time::Duration;
+use std::{fs, io};
 
 use crate::engine::Result;
 
@@ -55,6 +57,22 @@ impl Probe {
     /// Returns failures to read `/proc`.
     pub fn written() -> Result<u64> {
         Self::field("/proc/self/io", "write_bytes:")
+    }
+
+    /// Bytes the files in `dir` take up on disk. Files deleted while it
+    /// counts are skipped.
+    /// # Errors
+    /// Returns failures to read the directory.
+    pub fn disk(dir: &Path) -> Result<u64> {
+        let mut used = 0;
+        for entry in fs::read_dir(dir)? {
+            match entry?.metadata() {
+                Ok(metadata) => used += metadata.blocks() * 512,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(used)
     }
 
     /// CPU time of every thread, including ones that have ended.

@@ -29,6 +29,15 @@ pub trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// Rewrite only files that are at least `percent` dead. Returns false if
+    /// the engine has no call for it.
+    /// # Errors
+    /// Returns the engine's failure.
+    fn compact_above(&self, percent: u8) -> Result<bool> {
+        let _ = percent;
+        Ok(false)
+    }
+
     /// Make every earlier write durable.
     /// # Errors
     /// Returns the engine's failure.
@@ -72,19 +81,42 @@ impl Kind {
         !matches!(self, Self::Lmdb | Self::Redb)
     }
 
-    /// Open a store in `dir`.
+    /// Whether space comes back only when the caller compacts.
+    #[must_use]
+    pub fn manual(self) -> bool {
+        matches!(self, Self::Nimbus | Self::Before)
+    }
+
+    /// Open a store in `dir` with 64 MiB files.
     /// # Errors
     /// Returns the engine's failure.
     pub fn open(self, dir: &Path, durable: bool) -> Result<Box<dyn Engine>> {
+        self.open_sized(dir, durable, 64 << 20)
+    }
+
+    /// Open a store in `dir` whose log files, or `RocksDB` memtables and
+    /// tables, hold `segment` bytes. LMDB and redb have no such size.
+    /// # Errors
+    /// Returns the engine's failure.
+    pub fn open_sized(self, dir: &Path, durable: bool, segment: u64) -> Result<Box<dyn Engine>> {
         Ok(match self {
             Self::Nimbus => Box::new(Nimbus(
-                nimbusdb::Options { sync_on_commit: durable, ..Default::default() }.open(dir)?,
+                nimbusdb::Options {
+                    sync_on_commit: durable,
+                    segment_bytes: segment,
+                    ..Default::default()
+                }
+                .open(dir)?,
             )),
             Self::Before => Box::new(Before(
-                nimbusdb_before::Options { sync_on_commit: durable, ..Default::default() }
-                    .open(dir)?,
+                nimbusdb_before::Options {
+                    sync_on_commit: durable,
+                    segment_bytes: segment,
+                    ..Default::default()
+                }
+                .open(dir)?,
             )),
-            Self::Rocks => Box::new(Rocks::open(dir, durable)?),
+            Self::Rocks => Box::new(Rocks::open(dir, durable, segment)?),
             Self::Lmdb => Box::new(Lmdb::open(dir, durable)?),
             Self::Redb => Box::new(Redb::open(dir, durable)?),
         })
@@ -105,6 +137,11 @@ impl Engine for Nimbus {
 
     fn compact(&self) -> Result<()> {
         Ok(self.0.compact()?)
+    }
+
+    fn compact_above(&self, percent: u8) -> Result<bool> {
+        self.0.compact_above(percent)?;
+        Ok(true)
     }
 
     fn sync(&self) -> Result<()> {
@@ -140,10 +177,11 @@ pub struct Rocks {
 }
 
 impl Rocks {
-    /// Open a store in `dir`.
+    /// Open a store in `dir` with `segment`-byte memtables and tables and a
+    /// first level of four tables. At 64 MiB these are the defaults.
     /// # Errors
     /// Returns the engine's failure.
-    pub fn open(dir: &Path, durable: bool) -> Result<Self> {
+    pub fn open(dir: &Path, durable: bool, segment: u64) -> Result<Self> {
         let mut table = rocksdb::BlockBasedOptions::default();
         table.set_bloom_filter(10.0, false);
         table.set_block_cache(&rocksdb::Cache::new_lru_cache(256 << 20));
@@ -152,6 +190,9 @@ impl Rocks {
         options.set_compression_type(rocksdb::DBCompressionType::None);
         options.set_block_based_table_factory(&table);
         options.increase_parallelism(4);
+        options.set_write_buffer_size(usize::try_from(segment)?);
+        options.set_target_file_size_base(segment);
+        options.set_max_bytes_for_level_base(4 * segment);
         let mut write = rocksdb::WriteOptions::default();
         write.set_sync(durable);
         Ok(Self { db: rocksdb::DB::open(&options, dir)?, write })

@@ -1,6 +1,9 @@
 //! Benchmarks of `NimbusDB` against its earlier self and other embedded stores.
 //! Every engine runs the same seeded workload in a process of its own.
 
+mod churn;
+pub use churn::{Gauge, Outcome, Policy};
+
 mod engine;
 pub use engine::{Before, Engine, Kind, Lmdb, Nimbus, Redb, Result, Rocks};
 

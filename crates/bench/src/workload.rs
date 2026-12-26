@@ -20,6 +20,16 @@ pub enum Access {
     Skewed,
 }
 
+impl Access {
+    /// The next key id, below `zipf`'s count for skewed access.
+    pub fn pick(self, rng: &mut Rng, keys: u32, zipf: &Zipf) -> u32 {
+        match self {
+            Self::Uniform => rng.u32(..keys),
+            Self::Skewed => zipf.sample(rng),
+        }
+    }
+}
+
 /// The generator from "Quickly Generating Billion-Record Synthetic Databases".
 #[derive(Clone, Copy)]
 pub struct Zipf {
@@ -120,11 +130,7 @@ impl Workload {
                         let mut out = Vec::new();
                         let mut due = Instant::now();
                         while !stop.load(Ordering::Relaxed) {
-                            let id = match plan.access {
-                                Access::Uniform => rng.u32(..self.keys),
-                                Access::Skewed => zipf.sample(&mut rng),
-                            };
-                            let key = Self::key(id);
+                            let key = Self::key(plan.access.pick(&mut rng, self.keys, &zipf));
                             let write = rng.u8(..100) < plan.writes;
                             value[0] = value[0].wrapping_add(1);
                             let mut start = Instant::now();
