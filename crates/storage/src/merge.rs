@@ -34,6 +34,9 @@ pub struct Merge {
 impl Merge {
     /// Stop filling a chunk at this many staged bytes, whatever its record count.
     pub const CHUNK_BYTES: usize = 1 << 20;
+    /// Sync the checkpoint each time it grows this much. Unwritten pages would
+    /// otherwise pile up until the kernel makes foreground writes wait.
+    pub const SYNC_BYTES: u64 = 16 << 20;
 
     /// Describe a merge of `sources` into checkpoint `id`, whose table slot is
     /// already reserved.
@@ -114,7 +117,7 @@ impl Merge {
         let mut file = File::options().read(true).write(true).create_new(true).open(&tmp)?;
         let (mut staged, mut live) = (Vec::new(), Vec::new());
         let mut frame = Vec::new();
-        let (mut pos, mut count) = (0, 0);
+        let (mut pos, mut synced, mut count) = (0, 0, 0);
         for (slot, source) in &self.sources {
             let frames = source.frames()?;
             let mut records = Records::new(frames);
@@ -145,6 +148,10 @@ impl Merge {
                         hint.push(change.key, Some(&location.at(self.slot, offset)), offset);
                     }
                     pos += frame.len() as u64;
+                    if pos - synced >= Self::SYNC_BYTES {
+                        file.sync_data()?;
+                        synced = pos;
+                    }
                     count += live.len() as u64;
                 }
                 pause()?;
