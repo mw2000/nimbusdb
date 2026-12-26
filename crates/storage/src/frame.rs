@@ -109,13 +109,49 @@ impl Frame {
     }
 }
 
+/// Walks the changes in one frame body, yielding each with the byte offset of
+/// its value.
+#[derive(Clone)]
+pub struct Body<'a> {
+    bytes: &'a [u8],
+    offset: u64,
+}
+
+impl<'a> Body<'a> {
+    /// Walk `bytes`, a frame body that starts at `offset` in its segment.
+    #[must_use]
+    pub fn new(bytes: &'a [u8], offset: u64) -> Self {
+        Self { bytes, offset }
+    }
+
+    /// The next change, or `None` at the end.
+    /// # Errors
+    /// Rejects records that fail [`Change::size`] validation.
+    pub fn advance(&mut self) -> io::Result<Option<(Change<'a>, u64)>> {
+        if self.bytes.is_empty() {
+            return Ok(None);
+        }
+        let (header, rest) = self.bytes.split_first_chunk::<RECORD>().ok_or(CORRUPT)?;
+        let key_len = u16::from_le_bytes([header[0], header[1]]) as usize;
+        let len = u16::from_le_bytes([header[2], header[3]]);
+        let expiry = u64::from_le_bytes(header[4..].try_into().expect("fixed header"));
+        let (key, rest) = rest.split_at_checked(key_len).ok_or(CORRUPT)?;
+        let (data, tail) =
+            rest.split_at_checked(if len == DELETE { 0 } else { len as usize }).ok_or(CORRUPT)?;
+        let change = Change { key, value: (len != DELETE).then_some(data), expiry };
+        let value = self.offset + (RECORD + key_len) as u64;
+        self.offset += change.size().map_err(|_| CORRUPT)? as u64;
+        self.bytes = tail;
+        Ok(Some((change, value)))
+    }
+}
+
 /// Walks the commit frames of one segment, yielding each change with the byte
 /// offset of its value. A torn tail ends the walk with [`Records::end`] short
 /// of the segment length; the caller decides whether that is legal.
 pub struct Records<'a> {
     bytes: &'a [u8],
-    body: &'a [u8],
-    offset: usize,
+    body: Body<'a>,
     end: usize,
 }
 
@@ -123,7 +159,7 @@ impl<'a> Records<'a> {
     /// Walk `bytes`, which starts at offset zero of a segment.
     #[must_use]
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, body: &[], offset: 0, end: 0 }
+        Self { bytes, body: Body::new(&[], 0), end: 0 }
     }
 
     /// The offset after the last whole frame reached so far.
@@ -136,28 +172,18 @@ impl<'a> Records<'a> {
     /// # Errors
     /// Rejects damaged frames and records that fail [`Change::size`] validation.
     pub fn advance(&mut self) -> io::Result<Option<(Change<'a>, u64)>> {
-        if self.body.is_empty() {
-            if self.end == self.bytes.len() {
-                return Ok(None);
-            }
-            let Some(body) = Frame::split(Frame::MAGIC, &self.bytes[self.end..])? else {
-                return Ok(None);
-            };
-            self.body = body;
-            self.offset = self.end + Frame::HEADER;
-            self.end = self.offset + body.len();
+        if let Some(record) = self.body.advance()? {
+            return Ok(Some(record));
         }
-        let (header, rest) = self.body.split_at_checked(RECORD).ok_or(CORRUPT)?;
-        let key_len = u16::from_le_bytes([header[0], header[1]]) as usize;
-        let len = u16::from_le_bytes([header[2], header[3]]);
-        let expiry = u64::from_le_bytes(header[4..].try_into().expect("fixed header"));
-        let (key, rest) = rest.split_at_checked(key_len).ok_or(CORRUPT)?;
-        let (data, tail) =
-            rest.split_at_checked(if len == DELETE { 0 } else { len as usize }).ok_or(CORRUPT)?;
-        let change = Change { key, value: (len != DELETE).then_some(data), expiry };
-        self.offset += change.size().map_err(|_| CORRUPT)?;
-        self.body = tail;
-        Ok(Some((change, (self.offset - data.len()) as u64)))
+        if self.end == self.bytes.len() {
+            return Ok(None);
+        }
+        let Some(body) = Frame::split(Frame::MAGIC, &self.bytes[self.end..])? else {
+            return Ok(None);
+        };
+        self.body = Body::new(body, (self.end + Frame::HEADER) as u64);
+        self.end += Frame::HEADER + body.len();
+        self.body.advance()
     }
 }
 

@@ -2,7 +2,7 @@
 //! every log up to its own number, including files left by interrupted cleanup.
 
 mod frame;
-pub use frame::{CORRUPT, Change, DELETE, Frame, RECORD, Records};
+pub use frame::{Body, CORRUPT, Change, DELETE, Frame, RECORD, Records};
 
 mod hint;
 pub use hint::Hint;
