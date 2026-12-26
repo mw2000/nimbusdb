@@ -170,6 +170,36 @@ fn hints_are_optional_and_never_trusted_blindly() -> io::Result<()> {
 }
 
 #[test]
+fn parallel_recovery_keeps_log_order() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Long keys make the log exceed what one recovery thread replays. Small
+    // values have no hints, large ones do.
+    for size in [4, 2000] {
+        let open = || Options { segment_bytes: 512 << 10, ..Options::default() }.open(dir.path());
+        let db = open()?;
+        for round in 0..4u8 {
+            for i in 0..1500u16 {
+                let key = [&i.to_le_bytes()[..], &[b'k'; 600]].concat();
+                if i % 7 == u16::from(round) {
+                    db.delete(&key)?;
+                } else if i % 3 != u16::from(round) {
+                    db.set(&key, &vec![round; size])?;
+                }
+            }
+        }
+        let expected = db.scan(b"")?;
+        assert!(expected.len() > 1000);
+        drop(db);
+        assert!(open()?.scan(b"")? == expected, "size={size}");
+        let db = open()?;
+        db.compact()?;
+        drop(db);
+        assert!(open()?.scan(b"")? == expected, "size={size} compacted");
+    }
+    Ok(())
+}
+
+#[test]
 fn hint_left_by_a_crashed_rotation_is_ignored() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let open = || Options { segment_bytes: 4096, ..Options::default() }.open(dir.path());

@@ -8,7 +8,7 @@ mod hint;
 pub use hint::Hint;
 
 mod index;
-pub use index::{Entries, INLINE, Index, Location, Shard, Storage};
+pub use index::{Entries, INLINE, Index, Location, Part, Shard, Storage};
 
 mod log;
 pub use log::{Log, SEAL_SECONDS, Stage, Turn, UNSEALED, Writer};

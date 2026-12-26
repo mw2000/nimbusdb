@@ -8,11 +8,13 @@
 //! the index, never for the disk.
 
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
+use std::num::NonZero;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ScopedJoinHandle};
 
 use metrics::{
     Histogram, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
@@ -22,7 +24,7 @@ use tracing::{debug_span, info, info_span, trace_span, warn};
 
 use crate::frame::{Body, CORRUPT, Change, Frame, Records};
 use crate::hint::Hint;
-use crate::index::{Index, Location};
+use crate::index::{Index, Location, Part};
 use crate::merge::Merge;
 use crate::sealer::{Pending, Sealer};
 use crate::segment::{Directory, Entry, Segment, SegmentId};
@@ -114,6 +116,10 @@ pub struct Log {
 impl Log {
     /// How often to check for a finished write before sleeping.
     const SPINS: u32 = 512;
+    /// How many bytes of hints and logs justify another recovery thread.
+    const PART: u64 = 1 << 20;
+    /// Every recovery thread walks every record, so many would only repeat work.
+    const PARTS: usize = 8;
 
     /// Recover the latest checkpoint and subsequent writes at Unix time `now`
     /// in nanoseconds, taking an exclusive process lock on the directory.
@@ -127,7 +133,7 @@ impl Log {
         let list = Entry::scan(&dir.path)?;
         span.record("files", list.len());
         let start = list.iter().rposition(|entry| entry.id.base).unwrap_or(0);
-        let mut writer = Writer::default();
+        let (mut writer, mut sealed) = (Writer::default(), Vec::new());
         let mut log = Self {
             dir,
             durable,
@@ -158,10 +164,11 @@ impl Log {
             let segment = Arc::new(Segment::new(id, file));
             writer.slot = log.index.push(Some(&segment));
             if writable {
+                log.replay(&std::mem::take(&mut sealed), now)?;
                 log.recover(&mut writer, &segment, next.flatten(), now)?;
             } else {
                 segment.seal()?;
-                log.replay(&segment, writer.slot, now)?;
+                sealed.push((writer.slot, segment.clone()));
             }
             writer.active = Some(segment.clone());
             writer.last = id.number;
@@ -181,6 +188,7 @@ impl Log {
             log.dir.lock.sync_all()?;
             break;
         }
+        log.replay(&sealed, now)?;
         info!(keys = log.index.len(), "Recovered database");
         if writer.active.as_ref().is_none_or(|segment| segment.id().base) {
             log.create(&mut writer, None)?;
@@ -226,11 +234,43 @@ impl Log {
         Ok(())
     }
 
-    /// Rebuild the index from a sealed segment, through its hint when it has a
+    /// Rebuild the index from sealed segments, oldest first. Several threads
+    /// each walk all of them but fill only their own shards, so every key
+    /// still sees its records in log order.
+    /// # Errors
+    /// See [`Log::replay_part`].
+    pub fn replay(&self, sealed: &[(u32, Arc<Segment>)], now: u64) -> io::Result<()> {
+        let mut bytes = 0;
+        for (_, segment) in sealed {
+            let hint = fs::metadata(self.dir.path.join(segment.id().hint()));
+            bytes += hint.map_or(segment.frames()?.len() as u64, |hint| hint.len());
+        }
+        let cores = thread::available_parallelism().map_or(1, NonZero::get).min(Self::PARTS);
+        let parts = cores.min(usize::try_from(bytes / Self::PART).unwrap_or(cores) + 1);
+        let run = |part| {
+            sealed.iter().try_for_each(|(slot, segment)| {
+                self.replay_part(segment, *slot, now, Part { part, parts })
+            })
+        };
+        thread::scope(|scope| {
+            let others: Vec<_> = (1..parts).map(|part| scope.spawn(move || run(part))).collect();
+            let first = run(0);
+            let join = |other: ScopedJoinHandle<'_, _>| other.join().expect("replay panicked");
+            others.into_iter().map(join).fold(first, io::Result::and)
+        })
+    }
+
+    /// Fill some shards from a sealed segment, through its hint when it has a
     /// valid one. Values skipped this way are still checksummed when read.
     /// # Errors
     /// Returns corruption, including any torn tail, and filesystem errors.
-    pub fn replay(&self, segment: &Segment, slot: u32, now: u64) -> io::Result<()> {
+    pub fn replay_part(
+        &self,
+        segment: &Segment,
+        slot: u32,
+        now: u64,
+        part: Part,
+    ) -> io::Result<()> {
         let frames = segment.frames()?;
         let len = frames.len() as u64;
         let span =
@@ -240,29 +280,27 @@ impl Log {
             &self.dir.path.join(segment.id().hint()),
             slot,
             len,
-            |count| {
-                if self.index.is_empty() {
-                    self.index.reserve(count);
-                }
-            },
-            |key, location| self.index.apply(key, location, now),
+            |count| self.index.reserve(part, count),
+            |key, location| self.index.load(part, key, location, now),
         );
-        let result = match hint {
+        let result = match &hint {
             Ok(true) => "used",
             Ok(false) => "missing",
-            Err(error) => {
-                warn!(%error, number = segment.id().number, "Ignored an unusable hint file");
-                "rejected"
-            }
+            Err(_) => "rejected",
         };
         span.record("hint", result);
-        counter!(HINTS, "result" => result).increment(1);
+        if part.part == 0 {
+            counter!(HINTS, "result" => result).increment(1);
+            if let Err(error) = hint {
+                warn!(%error, number = segment.id().number, "Ignored an unusable hint file");
+            }
+        }
         if result == "used" {
             return Ok(());
         }
         let mut records = Records::new(frames);
         while let Some((change, offset)) = records.advance()? {
-            self.index.apply(change.key, Location::of(change, slot, offset), now);
+            self.index.load(part, change.key, Location::of(change, slot, offset), now);
         }
         if records.end() == frames.len() { Ok(()) } else { Err(CORRUPT.into()) }
     }

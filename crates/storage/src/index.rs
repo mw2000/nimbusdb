@@ -316,6 +316,23 @@ impl<'a> Iterator for Entries<'a> {
     }
 }
 
+/// The share of the shards that one of several recovery threads fills.
+#[derive(Clone, Copy)]
+pub struct Part {
+    /// Which thread this is, starting at zero.
+    pub part: usize,
+    /// How many threads there are.
+    pub parts: usize,
+}
+
+impl Part {
+    /// Whether this thread fills `shard`.
+    #[must_use]
+    pub fn owns(self, shard: usize) -> bool {
+        shard % self.parts == self.part
+    }
+}
+
 /// The key directory: a sharded hash map from key to the location of its live
 /// value, with the segments those locations point into. Hashing is keyed per
 /// process, so untrusted keys cannot force collisions.
@@ -386,13 +403,22 @@ impl Index {
         self.len() == 0
     }
 
-    /// Make room for about `additional` more keys.
-    pub fn reserve(&self, additional: usize) {
-        for mut shard in self.write_all() {
-            let Shard { table, arena, .. } = &mut *shard;
-            table.reserve(additional / Self::SHARDS, |&at| {
-                self.keyed.hash_one(Shard::key(arena, at))
-            });
+    /// Make room for `total` keys in an index that is still empty, in the
+    /// shards that belong to `part`.
+    pub fn reserve(&self, part: Part, total: usize) {
+        for shard in (0..Self::SHARDS).filter(|&shard| part.owns(shard)) {
+            let mut shard = self.write(shard);
+            if shard.table.is_empty() {
+                shard.table = HashTable::with_capacity(total / Self::SHARDS);
+            }
+        }
+    }
+
+    /// Apply a recovered record if its key belongs to `part`.
+    pub fn load(&self, part: Part, key: &[u8], location: Option<Location>, now: u64) {
+        let (hash, shard) = self.place(key);
+        if part.owns(shard) {
+            self.write(shard).apply(&self.keyed, hash, key, location, now);
         }
     }
 
