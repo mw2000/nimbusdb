@@ -265,7 +265,7 @@ fn slots_free_in_any_order() -> io::Result<()> {
     let file = File::open(dir.path().join(SegmentId::log(1).filename()))?;
     table.install(4, Arc::new(Segment::new(SegmentId::log(1), file)));
     assert_eq!(open(&table), [4]);
-    assert_eq!(table.release(5).len(), 1);
+    assert_eq!(table.free(0..5).len(), 1);
     assert_eq!(table.next(), 5);
     Ok(())
 }
@@ -281,8 +281,9 @@ fn relocation_skips_keys_outside_the_sources() {
         shard.insert(&keyed, keyed.hash_one(key), key, &at(slot));
     }
     for key in [&b"a"[..], b"b", b"c"] {
-        shard.relocate(keyed.hash_one(key), key, &[2, 3], 6, 100);
+        let change = Change { key, value: Some(&[0; 400]), expiry: u64::MAX };
+        shard.relocate(keyed.hash_one(key), change, &[2, 3], 6, 100);
     }
-    let slot = |key: &[u8]| shard.peek(keyed.hash_one(key), key).and_then(|l| l.slot());
+    let slot = |key: &[u8]| shard.peek(keyed.hash_one(key), key).map(|l| l.slot());
     assert_eq!([slot(b"a"), slot(b"b"), slot(b"c")], [Some(6), Some(5), Some(1)]);
 }

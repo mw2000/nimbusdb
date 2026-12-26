@@ -700,6 +700,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "crc32fast",
+ "fastrand",
  "hashbrown 0.16.1",
  "memmap2",
  "metrics",

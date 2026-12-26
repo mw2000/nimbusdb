@@ -18,7 +18,7 @@ use tracing::{debug_span, info_span, warn};
 
 use crate::frame::{Body, CORRUPT, Frame, Records};
 use crate::hint::Hint;
-use crate::index::INLINE;
+use crate::index::{Dead, INLINE};
 use crate::log::Log;
 use crate::sealer::Sealer;
 use crate::segment::{Segment, SegmentId};
@@ -63,13 +63,13 @@ impl Merge {
     ) -> io::Result<()> {
         assert!(chunk > 0);
         let span = info_span!("storage.compact", live = Empty, bytes = Empty).entered();
+        log.index().expire(now, chunk, &mut pause)?;
         let merge = log.split()?;
         pause()?;
         Sealer::through(log, merge.id.number)?;
         pause()?;
         let mut hint = Hint::default();
-        let mut expired = Vec::new();
-        let (segment, live) = merge.copy(log, now, chunk, &mut hint, &mut expired, &mut pause)?;
+        let (segment, live) = merge.copy(log, chunk, &mut hint, &mut pause)?;
         let bytes = segment.frames()?.len() as u64;
         span.record("live", live);
         span.record("bytes", bytes);
@@ -81,12 +81,6 @@ impl Merge {
         }
         pause()?;
         merge.relocate(log, segment, chunk, &mut pause)?;
-        for keys in expired.chunks(chunk) {
-            for key in keys {
-                log.index().expire(key, now);
-            }
-            pause()?;
-        }
         // Unmapping is slow, so the last references go away outside the lock.
         drop(log.index().release(merge.slot));
         let Self { dir, id, .. } = merge;
@@ -95,16 +89,14 @@ impl Merge {
     }
 
     /// Copy live records into the staging file and sync it. Returns the mapped
-    /// checkpoint and its record count, and collects keys that have expired.
+    /// checkpoint and its record count.
     /// # Errors
     /// Returns read, checksum and write failures, or the error from `pause`.
-    pub fn copy<'a>(
-        &'a self,
+    pub fn copy(
+        &self,
         log: &Log,
-        now: u64,
         chunk: usize,
         hint: &mut Hint,
-        expired: &mut Vec<&'a [u8]>,
         pause: &mut impl FnMut() -> io::Result<()>,
     ) -> io::Result<(Segment, u64)> {
         let _span = debug_span!("storage.compact.copy", sources = self.sources.len()).entered();
@@ -136,7 +128,7 @@ impl Merge {
                     }
                 }
                 live.clear();
-                log.index().select(*slot, now, &mut staged, &mut live, expired);
+                log.index().select(*slot, &mut staged, &mut live);
                 if !live.is_empty() {
                     frame.clear();
                     Frame::encode(&mut frame, live.iter().map(|&(change, _)| change))?;
@@ -170,7 +162,8 @@ impl Merge {
     /// Walking the checkpoint also verifies it before its sources go away.
     /// # Errors
     /// Returns checksum failures, or the error from `pause`. Stopping early
-    /// leaves the index split between valid old and new locations.
+    /// leaves the index split between valid old and new locations, and the
+    /// copies not moved yet are not counted dead.
     pub fn relocate(
         &self,
         log: &Log,
@@ -186,21 +179,28 @@ impl Merge {
         sources.sort_unstable();
         let mut records = Records::new(segment.frames()?);
         let mut moves = Vec::new();
-        let mut more = true;
+        let (mut copies, mut more) = (Dead::default(), true);
         while more {
             moves.clear();
-            while moves.len() < chunk {
+            for _ in 0..chunk {
                 let Some((change, offset)) = records.advance()? else {
                     more = false;
                     break;
                 };
-                if change.value.is_some_and(|value| value.len() > INLINE) {
-                    moves.push((change.key, offset));
+                match change.value {
+                    Some(value) if value.len() > INLINE => moves.push((change, offset)),
+                    Some(value) => {
+                        copies.add(change.key, u16::try_from(value.len()).expect("inline"));
+                    }
+                    None => (),
                 }
             }
             log.index().relocate(&sources, self.slot, &moves);
             pause()?;
         }
-        if records.end() == segment.frames()?.len() { Ok(()) } else { Err(CORRUPT.into()) }
+        if records.end() != segment.frames()?.len() {
+            return Err(CORRUPT.into());
+        }
+        log.index().adopt(&sources, self.slot, copies, chunk, pause)
     }
 }

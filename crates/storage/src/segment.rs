@@ -379,6 +379,12 @@ pub enum Slot {
 }
 
 impl Table {
+    /// The first slot that was not freed and dropped.
+    #[must_use]
+    pub fn first(&self) -> u32 {
+        self.first
+    }
+
     /// The slot the next [`Table::push`] fills.
     #[must_use]
     pub fn next(&self) -> u32 {
@@ -415,12 +421,6 @@ impl Table {
             Slot::Reserved | Slot::Free => None,
         };
         (self.first..).zip(&self.slots).filter_map(open).collect()
-    }
-
-    /// Free every slot before `slot`, reserved ones included. See
-    /// [`Table::free`].
-    pub fn release(&mut self, slot: u32) -> Vec<Handle> {
-        self.free(self.first..slot)
     }
 
     /// Free `slots`, open or reserved, and drop the freed ones at the front.

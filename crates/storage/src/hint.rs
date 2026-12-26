@@ -53,7 +53,7 @@ impl Hint {
         self.bytes.extend_from_slice(&expiry.to_le_bytes());
         self.bytes.extend_from_slice(key);
         match location.map(Location::storage) {
-            Some(Storage::Inline { bytes, len }) => {
+            Some(Storage::Inline { bytes, len, .. }) => {
                 self.bytes.extend_from_slice(&bytes[..usize::from(*len)]);
             }
             Some(Storage::Disk { offset, crc, .. }) => {
